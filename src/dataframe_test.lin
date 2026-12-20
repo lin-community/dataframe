@@ -97,7 +97,6 @@ fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
 	t.Equal(sel.ColumnNames()[1], "age")
 
 	let dropped = match df.Drop(["active"]) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -109,7 +108,6 @@ fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
 	t.Assert(!dropped.HasColumn("active"))
 
 	let renamed = match sel.Rename("age", "years") {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -121,7 +119,6 @@ fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
 	t.Assert(!renamed.HasColumn("age"))
 
 	let withCol = match renamed.WithColumn(Series.FromInt64("rank", [1, 2, 3, 4, 5])) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -247,7 +244,6 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 	}
 
 	let gb = match sales.GroupBy(["dept"]) {
-
 		.Ok(g) => g
 		.Err(_) => {
 			t.Assert(false)
@@ -256,7 +252,6 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 	}
 
 	let agg = match gb.Agg([AggSpec.Count("amount", "n"), AggSpec.Sum("amount", "total"), AggSpec.Mean("amount", "avg"), AggSpec.Min("amount", "lo"), AggSpec.Max("amount", "hi")]) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -337,7 +332,6 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 	}
 
 	let inner = match left.InnerJoin(right, "id") {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -356,7 +350,6 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 	}
 
 	let leftJoined = match left.LeftJoin(right, "id") {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -757,7 +750,6 @@ fun TestParquetRoundTripAllTypesMultiRowGroupAndErrors(t: ^testing.Test) {
 	let b4: List[U8] = []
 
 	let df = match DataFrame.New([Series.FromOptInt64("i64_col", [.Some(-9223372036854775807), .None, .Some(0), .Some(42), .Some(9876543210)]), Series.FromOptFloat64("f64_col", [.Some(3.141592653589793), .Some(-0.0), .None, .Some(1.5e-12), .Some(42.25)]), Series.FromOptBool("bool_col", [.Some(true), .Some(false), .None, .Some(true), .Some(false)]), Series.FromOptUtf8("utf8_col", [.Some("alpha"), .None, .Some("hello, parquet!"), .Some(""), .Some("omega")]), Series.FromOptBinary("bin_col", [.Some(b0), .None, .Some(b2), .None, .Some(b4)])]) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -1078,7 +1070,6 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 	out.Push(b'1')
 
 	let df = match ReadParquet(out) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -1325,7 +1316,6 @@ fun TestParquetProjectionAndRowGroupMemoryLimit(t: ^testing.Test) {
 	}
 
 	let pqBytes = match df.ToParquetWith(ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 3 }) {
-
 		.Ok(b) => b
 		.Err(_) => {
 			t.Assert(false)
@@ -1386,7 +1376,6 @@ fun TestLarge100kRowsDataFrameAndParquet(t: ^testing.Test) {
 	}
 
 	let df = match DataFrame.New([Series.FromInt64("id", ids), Series.FromInt64("grp", groups), Series.FromFloat64("val", vals)]) {
-
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
