@@ -1113,3 +1113,381 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 		.Err(_) => t.Assert(false)
 	}
 }
+
+@Test
+fun TestEmptySingleColumnAllNullAndMixedTypes(t: ^testing.Test) {
+	// 1. Empty DataFrame (0 cols, 0 rows) and 0-row typed DataFrame
+	let empty = DataFrame.Empty()
+	t.Equal(empty.NumRows(), 0)
+	t.Equal(empty.NumCols(), 0)
+	t.Assert(!empty.HasColumn("x"))
+	t.Equal(empty.Head(5).NumRows(), 0)
+	t.Equal(empty.Tail(5).NumRows(), 0)
+	t.Equal(empty.Slice(0, 10).NumRows(), 0)
+	t.Assert(empty.ToTableString().Contains("+---+"))
+	match DataFrame.FromCsv("") {
+		.Ok(d) => {
+			t.Equal(d.NumRows(), 0)
+			t.Equal(d.NumCols(), 0)
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match DataFrame.FromJsonLines("\n\n") {
+		.Ok(d) => {
+			t.Equal(d.NumRows(), 0)
+			t.Equal(d.NumCols(), 0)
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let zeroRowDf = match DataFrame.New([Series.Empty("id", .Int64), Series.Empty("name", .Utf8)]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(zeroRowDf.NumRows(), 0)
+	t.Equal(zeroRowDf.NumCols(), 2)
+	let zeroPq = match zeroRowDf.ToParquet() {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let zeroBack = match DataFrame.FromParquet(zeroPq) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(zeroBack.NumRows(), 0)
+	t.Equal(zeroBack.NumCols(), 2)
+
+	// 2. Single-column DataFrame operations + Parquet/CSV/NDJSON round-trip
+	let single = match DataFrame.New([Series.FromInt64("only", [30, 10, 20, 10])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(single.NumCols(), 1)
+	t.Equal(single.NumRows(), 4)
+	let singleSorted = match single.SortBy("only", true) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match singleSorted.Column("only") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(10))
+			t.Assert(c.GetInt64(1) == .Some(10))
+			t.Assert(c.GetInt64(2) == .Some(20))
+			t.Assert(c.GetInt64(3) == .Some(30))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let singleRenamed = match single.Rename("only", "val") {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Assert(singleRenamed.HasColumn("val"))
+	t.Assert(!singleRenamed.HasColumn("only"))
+	match singleRenamed.ToParquet() {
+		.Ok(b) => match DataFrame.FromParquet(b) {
+			.Ok(d) => {
+				t.Equal(d.NumCols(), 1)
+				t.Equal(d.NumRows(), 4)
+			}
+			.Err(_) => t.Assert(false)
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 3. All-null columns across all dtypes
+	let allNull = match DataFrame.New([Series.FromOptInt64("ni", [.None, .None, .None]), Series.FromOptFloat64("nf", [.None, .None, .None]), Series.FromOptBool("nb", [.None, .None, .None]), Series.FromOptUtf8("ns", [.None, .None, .None]), Series.FromOptBinary("nbin", [.None, .None, .None])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match allNull.Column("ni") {
+		.Ok(c) => {
+			t.Equal(c.NullCount(), 3)
+			t.Equal(c.ValidCount(), 0)
+			t.Assert(c.Sum() == .None)
+			t.Assert(c.Mean() == .None)
+			t.Assert(c.Std() == .None)
+			t.Assert(c.Min() == .None)
+			t.Assert(c.Max() == .None)
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let nullDesc = allNull.Describe()
+	match nullDesc.Column("nf") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 0.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(NearEq(v, 3.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(2))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let nullPq = match allNull.ToParquet() {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let nullBack = match DataFrame.FromParquet(nullPq) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(nullBack.NumRows(), 3)
+	match nullBack.Column("nbin") {
+		.Ok(c) => t.Equal(c.NullCount(), 3)
+		.Err(_) => t.Assert(false)
+	}
+
+	// 4. Mixed types in CSV and NDJSON
+	let mixedCsv = "a,b,c\n1,true,10\n2.5,false,hello\n,null,30\n"
+	let mCsvDf = match DataFrame.FromCsv(mixedCsv) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match mCsvDf.Column("a") {
+		.Ok(c) => t.Equal(c.dtype.ToString(), "f64")
+		.Err(_) => t.Assert(false)
+	}
+	match mCsvDf.Column("b") {
+		.Ok(c) => t.Equal(c.dtype.ToString(), "bool")
+		.Err(_) => t.Assert(false)
+	}
+	match mCsvDf.Column("c") {
+		.Ok(c) => t.Equal(c.dtype.ToString(), "utf8")
+		.Err(_) => t.Assert(false)
+	}
+
+	let mixedNdjson = "{\"k\":1,\"mix\":true}\n{\"k\":\"two\",\"mix\":42}\n"
+	let mJsonDf = match DataFrame.FromJsonLines(mixedNdjson) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match mJsonDf.Column("k") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "utf8")
+			t.Equal(c.FormatValue(0), "1")
+			t.Equal(c.FormatValue(1), "two")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match mJsonDf.Column("mix") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "utf8")
+			t.Equal(c.FormatValue(0), "true")
+			t.Equal(c.FormatValue(1), "42")
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestParquetProjectionAndRowGroupMemoryLimit(t: ^testing.Test) {
+	let df = match DataFrame.New([Series.FromInt64("id", [1, 2, 3, 4, 5, 6]), Series.FromFloat64("val", [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]), Series.FromUtf8("tag", ["a", "b", "c", "d", "e", "f"])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let pqBytes = match df.ToParquetWith(ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 3 }) {
+
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	// Column projection: read only ["tag", "id"] in requested order
+	let projected = match DataFrame.FromParquetWith(pqBytes, ParquetReadOptions.Project(["tag", "id"])) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(projected.NumCols(), 2)
+	t.Equal(projected.NumRows(), 6)
+	t.Equal(projected.ColumnNames()[0], "tag")
+	t.Equal(projected.ColumnNames()[1], "id")
+	t.Assert(!projected.HasColumn("val"))
+	match projected.Column("tag") {
+		.Ok(c) => t.Equal(c.FormatValue(5), "f")
+		.Err(_) => t.Assert(false)
+	}
+	match projected.Column("id") {
+		.Ok(c) => t.Assert(c.GetInt64(5) == .Some(6))
+		.Err(_) => t.Assert(false)
+	}
+
+	// Unknown projected column must fail cleanly
+	match DataFrame.FromParquetWith(pqBytes, ParquetReadOptions.Project(["missing"])) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "column not found")
+	}
+
+	// Row-group memory limit enforcement
+	let tinyOpts = ParquetReadOptions{ columns: []; maxRowGroupBytes: 16 }
+	match DataFrame.FromParquetWith(pqBytes, tinyOpts) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+}
+
+@Test
+fun TestLarge100kRowsDataFrameAndParquet(t: ^testing.Test) {
+	let n: I64 = 100000
+	let ids: List[I64] = []
+	let groups: List[I64] = []
+	let vals: List[F64] = []
+	let mask: List[Bool] = []
+	var i: I64 = 0
+	for i < n {
+		ids.Push(n - 1 - i)
+		groups.Push(i % 10)
+		vals.Push((i % 100) as F64)
+		mask.Push(i % 4 == 0)
+		i += 1
+	}
+
+	let df = match DataFrame.New([Series.FromInt64("id", ids), Series.FromInt64("grp", groups), Series.FromFloat64("val", vals)]) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(df.NumRows(), n)
+
+	// Slice 100k rows without intermediate index list
+	let sl = df.Slice(50000, 1000)
+	t.Equal(sl.NumRows(), 1000)
+	match sl.Column("id") {
+		.Ok(c) => t.Assert(c.GetInt64(0) == .Some(49999))
+		.Err(_) => t.Assert(false)
+	}
+
+	// FilterByMask keeps 25,000 rows
+	let filtered = match df.FilterByMask(mask) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(filtered.NumRows(), 25000)
+
+	// Unboxed numeric stats over 100k rows: avg of 0..99 is 49.5
+	match df.Column("val") {
+		.Ok(c) => {
+			match c.Mean() {
+				.Some(m) => t.Assert(NearEq(m, 49.5, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.Sum() {
+				.Some(s) => t.Assert(NearEq(s, 4950000.0, 1e-6))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Stable single-buffer merge sort on 100k rows
+	let sorted = match df.SortBy("id", true) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match sorted.Column("id") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(0))
+			t.Assert(c.GetInt64(n - 1) == .Some(n - 1))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// GroupBy + Agg over 100k rows (10 groups x 10,000 rows each)
+	let gb = match df.GroupBy(["grp"]) {
+		.Ok(g) => g
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let agg = match gb.Agg([AggSpec.Count("val", "cnt"), AggSpec.Sum("val", "total")]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(agg.NumRows(), 10)
+	match agg.Column("cnt") {
+		.Ok(c) => t.Assert(c.GetInt64(0) == .Some(10000))
+		.Err(_) => t.Assert(false)
+	}
+
+	// Parquet write + projected read on 100k rows (uncompressed for fast test)
+	let pq = match df.ToParquetWith(ParquetWriteOptions{ compression: .Uncompressed; rowGroupSize: 50000 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let proj = match DataFrame.FromParquetWith(pq, ParquetReadOptions.Project(["id"])) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(proj.NumCols(), 1)
+	t.Equal(proj.NumRows(), n)
+	match proj.Column("id") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(n - 1))
+			t.Assert(c.GetInt64(n - 1) == .Some(0))
+		}
+		.Err(_) => t.Assert(false)
+	}
+}

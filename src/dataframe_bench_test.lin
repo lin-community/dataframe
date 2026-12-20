@@ -1,0 +1,104 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchFrame(n: I64) -> DataFrame {
+	let ids: List[I64] = []
+	let groups: List[I64] = []
+	let vals: List[F64] = []
+	var i: I64 = 0
+	for i < n {
+		ids.Push(n - i)
+		groups.Push(i % 16)
+		vals.Push((i % 256) as F64 * 0.5)
+		i += 1
+	}
+	match DataFrame.New([Series.FromInt64("id", ids), Series.FromInt64("grp", groups), Series.FromFloat64("val", vals)]) {
+		.Ok(df) => df
+		.Err(_) => DataFrame.Empty()
+	}
+}
+
+@Bench
+fun BenchSeriesSum100k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(100000)
+	let col = match df.Column("val") {
+		.Ok(c) => c
+		.Err(_) => Series.Empty("val", .Float64)
+	}
+	b.SetBytes(100000 * 8)
+	b.Iter(() => { b.Keep(col.Sum()) })
+}
+
+@Bench
+fun BenchDataFrameSlice10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(100000)
+	b.SetBytes(10000 * 24)
+	b.Iter(() => {
+		let sl = df.Slice(25000, 10000)
+		b.Keep(sl.NumRows())
+	})
+}
+
+@Bench
+fun BenchDataFrameGroupByAgg10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(10000)
+	let specs = [AggSpec.Count("val", "n"), AggSpec.Sum("val", "s"), AggSpec.Mean("val", "m")]
+	b.SetBytes(10000 * 24)
+	b.Iter(() => {
+		match df.GroupBy(["grp"]) {
+			.Ok(gb) => match gb.Agg(specs) {
+				.Ok(res) => b.Keep(res.NumRows())
+				.Err(_) => {}
+			}
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchDataFrameSort10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(10000)
+	b.SetBytes(10000 * 24)
+	b.Iter(() => {
+		match df.SortBy("id", true) {
+			.Ok(res) => b.Keep(res.NumRows())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchParquetReadSnappy10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(10000)
+	let emptyPq: List[U8] = []
+	let pq = match df.ToParquet() {
+		.Ok(bytes) => bytes
+		.Err(_) => emptyPq
+	}
+	b.SetBytes(pq.Len())
+	b.Iter(() => {
+		match DataFrame.FromParquet(pq) {
+			.Ok(out) => b.Keep(out.NumRows())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchParquetProjectedRead10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(10000)
+	let emptyPq: List[U8] = []
+	let pq = match df.ToParquet() {
+		.Ok(bytes) => bytes
+		.Err(_) => emptyPq
+	}
+	let opts = ParquetReadOptions.Project(["id"])
+	b.SetBytes(pq.Len())
+	b.Iter(() => {
+		match DataFrame.FromParquetWith(pq, opts) {
+			.Ok(out) => b.Keep(out.NumRows())
+			.Err(_) => {}
+		}
+	})
+}
