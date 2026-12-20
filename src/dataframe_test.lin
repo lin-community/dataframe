@@ -1480,3 +1480,373 @@ fun TestLarge100kRowsDataFrameAndParquet(t: ^testing.Test) {
 		.Err(_) => t.Assert(false)
 	}
 }
+
+@Test
+fun TestNdjsonUnicodeSurrogateEscapes(t: ^testing.Test) {
+	// Valid surrogate pair -> 4-byte UTF-8 emoji; BMP escapes -> 2/3-byte UTF-8; escaped keys too.
+	let ndjson = "{\"emoji\":\"\\uD83D\\uDE00\",\"bmp\":\"caf\\u00E9 \\u4E2D\",\"key\\uD83D\\uDE80\":\"rocket\",\"edge\":\"\\uD7FF\\uE000\"}\n"
+	let df = match DataFrame.FromJsonLines(ndjson) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Assert(df.HasColumn("key🚀"))
+	match df.Column("emoji") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "😀")
+			let s = match c.GetUtf8(0) {
+				.Some(v) => v
+				.None => ""
+			}
+			t.Equal(s.Len(), 4)
+			t.Assert(s.ByteAt(0) == 0xF0u8 && s.ByteAt(1) == 0x9Fu8 && s.ByteAt(2) == 0x98u8 && s.ByteAt(3) == 0x80u8)
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("bmp") {
+		.Ok(c) => t.Equal(c.FormatValue(0), "café 中")
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("key🚀") {
+		.Ok(c) => t.Equal(c.FormatValue(0), "rocket")
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("edge") {
+		.Ok(c) => {
+			let s = match c.GetUtf8(0) {
+				.Some(v) => v
+				.None => ""
+			}
+			t.Equal(s.Len(), 6)
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Round-trip preserves decoded UTF-8 text.
+	let out = df.ToJsonLines()
+	let back = match DataFrame.FromJsonLines(out) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match back.Column("emoji") {
+		.Ok(c) => t.Equal(c.FormatValue(0), "😀")
+		.Err(_) => t.Assert(false)
+	}
+
+	// Unpaired / malformed UTF-16 surrogates are rejected with ParseError.
+	let badInputs: List[String] = ["{\"s\":\"\\uD83D\"}\n", "{\"s\":\"\\uD83Dabc\"}\n", "{\"s\":\"\\uD83D\\u0041\"}\n", "{\"s\":\"\\uDE00\"}\n", "{\"s\":\"\\u12\"}\n"]
+	for bad in badInputs {
+		match DataFrame.FromJsonLines(bad) {
+			.Ok(_) => t.Assert(false)
+			.Err(e) => t.Equal(e.kind.ToString(), "parse error")
+		}
+	}
+}
+
+@Test
+fun TestRawAccessorsReturnDefensiveCopies(t: ^testing.Test) {
+	let sInt = Series.FromOptInt64("i", [.Some(1), .None, .Some(3)])
+	let rawInt = sInt.RawInt64()
+	rawInt[0] = 999
+	rawInt.Push(777)
+	t.Assert(sInt.GetInt64(0) == .Some(1))
+	t.Assert(sInt.Len() == 3)
+	let rawInt2 = sInt.RawInt64()
+	t.Assert(rawInt2.Len() == 3)
+	t.Assert(rawInt2[0] == 1)
+
+	let sFlt = Series.FromFloat64("f", [1.5, 2.5])
+	let rawFlt = sFlt.RawFloat64()
+	rawFlt[0] = 99.0
+	rawFlt.Push(-1.0)
+	t.Assert(NearEq(match sFlt.GetFloat64(0) {
+		.Some(v) => v
+		.None => 0.0
+	}, 1.5, 1e-9))
+	t.Assert(sFlt.Len() == 2)
+	t.Assert(NearEq(sFlt.RawFloat64()[0], 1.5, 1e-9))
+
+	let sBool = Series.FromBool("b", [true, false])
+	let rawBool = sBool.RawBool()
+	rawBool[0] = false
+	rawBool.Push(true)
+	t.Assert(sBool.GetBool(0) == .Some(true))
+	t.Assert(sBool.Len() == 2)
+
+	let sStr = Series.FromUtf8("s", ["alpha", "beta"])
+	let rawStr = sStr.RawUtf8()
+	rawStr[0] = "corrupted"
+	rawStr.Push("extra")
+	t.Equal(sStr.FormatValue(0), "alpha")
+	t.Assert(sStr.Len() == 2)
+	t.Equal(sStr.RawUtf8()[0], "alpha")
+
+	let b0: List[U8] = [0x01u8, 0x02u8]
+	let b1: List[U8] = [0x03u8]
+	let sBin = Series.FromBinary("bin", [b0, b1])
+	let rawBin = sBin.RawBinary()
+	rawBin[0][0] = 0xFFu8
+	rawBin[0].Push(0x7Fu8)
+	rawBin.Push([0xAAu8])
+	match sBin.GetBinary(0) {
+		.Some(got) => {
+			t.Assert(got.Len() == 2)
+			t.Assert(got[0] == 0x01u8 && got[1] == 0x02u8)
+		}
+		.None => t.Assert(false)
+	}
+	t.Assert(sBin.Len() == 2)
+	let rawBin2 = sBin.RawBinary()
+	t.Assert(rawBin2.Len() == 2)
+	t.Assert(rawBin2[0][0] == 0x01u8)
+}
+
+fun BuildSyntheticInt64Page(optional: Bool, headerNumValues: I32, values: List[?I64]) -> List[U8] {
+	let body: List[U8] = []
+	if optional {
+		let defs: List[U32] = []
+		for v in values {
+			match v {
+				.Some(_) => defs.Push(1u32)
+				.None => defs.Push(0u32)
+			}
+		}
+		let rle = EncodeRleHybrid(defs, 1)
+		AppendLeU32(body, rle.Len() as U32)
+		for b in rle {
+			body.Push(b)
+		}
+	}
+	for v in values {
+		match v {
+			.Some(iv) => AppendLeU64(body, iv as U64)
+			.None => {}
+		}
+	}
+	var pw = ThriftWriter.New()
+	pw.BeginStruct()
+	pw.WriteI32Field(1 as I16, PQ_PAGE_DATA)
+	pw.WriteI32Field(2 as I16, body.Len() as I32)
+	pw.WriteI32Field(3 as I16, body.Len() as I32)
+	pw.WriteStructField(5 as I16)
+	pw.WriteI32Field(1 as I16, headerNumValues)
+	pw.WriteI32Field(2 as I16, PQ_ENC_PLAIN)
+	pw.WriteI32Field(3 as I16, PQ_ENC_RLE)
+	pw.WriteI32Field(4 as I16, PQ_ENC_RLE)
+	pw.EndStruct()
+	pw.EndStruct()
+	let out: List[U8] = []
+	for b in pw.Bytes() {
+		out.Push(b)
+	}
+	for b in body {
+		out.Push(b)
+	}
+	out
+}
+
+fun BuildSyntheticIndexPage() -> List[U8] {
+	var w = ThriftWriter.New()
+	w.BeginStruct()
+	w.WriteI32Field(1 as I16, PQ_PAGE_INDEX)
+	w.WriteI32Field(2 as I16, 0 as I32)
+	w.WriteI32Field(3 as I16, 0 as I32)
+	w.EndStruct()
+	w.Bytes()
+}
+
+fun BuildSyntheticInt64Parquet(pages: List[List[U8]], optional: Bool, fileNumRows: I64, rgNumRows: I64, colNumValues: I64, totalCompOverride: I64) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+	let colOffset = out.Len()
+	for pg in pages {
+		for b in pg {
+			out.Push(b)
+		}
+	}
+	let actualBytes = out.Len() - colOffset
+	let totalComp = if totalCompOverride >= 0 { totalCompOverride } else { actualBytes as I64 }
+	let rep = if optional { PQ_REP_OPTIONAL } else { PQ_REP_REQUIRED }
+	var fw = ThriftWriter.New()
+	fw.BeginStruct()
+	fw.WriteI32Field(1 as I16, 1 as I32)
+	fw.WriteListField(2 as I16, THRIFT_STRUCT, 2)
+	fw.BeginStruct()
+	fw.WriteStringField(4 as I16, "schema")
+	fw.WriteI32Field(5 as I16, 1 as I32)
+	fw.EndStruct()
+	fw.BeginStruct()
+	fw.WriteI32Field(1 as I16, PQ_TYPE_INT64)
+	fw.WriteI32Field(3 as I16, rep)
+	fw.WriteStringField(4 as I16, "v")
+	fw.EndStruct()
+	fw.WriteI64Field(3 as I16, fileNumRows)
+	fw.WriteListField(4 as I16, THRIFT_STRUCT, 1)
+	fw.BeginStruct()
+	fw.WriteListField(1 as I16, THRIFT_STRUCT, 1)
+	fw.BeginStruct()
+	fw.WriteI64Field(2 as I16, colOffset)
+	fw.WriteStructField(3 as I16)
+	fw.WriteI32Field(1 as I16, PQ_TYPE_INT64)
+	fw.WriteListField(2 as I16, THRIFT_I32, 1)
+	fw.WriteI32(PQ_ENC_PLAIN)
+	fw.WriteListField(3 as I16, THRIFT_BINARY, 1)
+	fw.WriteString("v")
+	fw.WriteI32Field(4 as I16, 0 as I32)
+	fw.WriteI64Field(5 as I16, colNumValues)
+	fw.WriteI64Field(6 as I16, actualBytes as I64)
+	fw.WriteI64Field(7 as I16, totalComp)
+	fw.WriteI64Field(9 as I16, colOffset)
+	fw.EndStruct()
+	fw.EndStruct()
+	fw.WriteI64Field(2 as I16, totalComp)
+	fw.WriteI64Field(3 as I16, rgNumRows)
+	fw.EndStruct()
+	fw.EndStruct()
+	let footer = fw.Bytes()
+	for b in footer {
+		out.Push(b)
+	}
+	AppendLeU32(out, footer.Len() as U32)
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+	out
+}
+
+fun TakePrefixBytes(src: List[U8], len: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < len {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestParquetPageLoopBoundariesAndMultiPageDecode(t: ^testing.Test) {
+	// 1. Multi-page REQUIRED INT64 chunk: 2 values, skipped INDEX page, zero-value DATA page, 3 values.
+	let p1 = BuildSyntheticInt64Page(false, 2 as I32, [.Some(10), .Some(20)])
+	let pEmpty = BuildSyntheticInt64Page(false, 0 as I32, [])
+	let p2 = BuildSyntheticInt64Page(false, 3 as I32, [.Some(30), .Some(40), .Some(50)])
+	let indexPage = BuildSyntheticIndexPage()
+	let pages: List[List[U8]] = [p1, indexPage, pEmpty, p2]
+	let bytes = BuildSyntheticInt64Parquet(pages, false, 5, 5, 5, -1)
+	let df = match ReadParquet(bytes) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df.NumRows(), 5)
+	t.Equal(df.NumCols(), 1)
+	match df.Column("v") {
+		.Ok(c) => {
+			t.Equal(c.Len(), 5)
+			t.Assert(c.GetInt64(0) == .Some(10))
+			t.Assert(c.GetInt64(1) == .Some(20))
+			t.Assert(c.GetInt64(2) == .Some(30))
+			t.Assert(c.GetInt64(3) == .Some(40))
+			t.Assert(c.GetInt64(4) == .Some(50))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 2. Multi-page OPTIONAL INT64 chunk with nulls split across pages.
+	let op1 = BuildSyntheticInt64Page(true, 3 as I32, [.Some(1), .None, .Some(3)])
+	let op2 = BuildSyntheticInt64Page(true, 2 as I32, [.None, .Some(5)])
+	let optPages: List[List[U8]] = [op1, op2]
+	let optBytes = BuildSyntheticInt64Parquet(optPages, true, 5, 5, 5, -1)
+	let optDf = match ReadParquet(optBytes) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(optDf.NumRows(), 5)
+	match optDf.Column("v") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(1))
+			t.Assert(c.IsNull(1))
+			t.Assert(c.GetInt64(2) == .Some(3))
+			t.Assert(c.IsNull(3))
+			t.Assert(c.GetInt64(4) == .Some(5))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 3. Zero-row file / zero-value chunk metadata decodes to an empty typed column.
+	let zeroPages: List[List[U8]] = []
+	let zeroBytes = BuildSyntheticInt64Parquet(zeroPages, false, 0, 0, 0, -1)
+	let zeroDf = match ReadParquet(zeroBytes) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(zeroDf.NumRows(), 0)
+	t.Equal(zeroDf.NumCols(), 1)
+	match zeroDf.Column("v") {
+		.Ok(c) => t.Equal(c.Len(), 0)
+		.Err(_) => t.Assert(false)
+	}
+
+	// 4. Last page body truncated: header still advertises full compressed size -> explicit error.
+	let p2Trunc = TakePrefixBytes(p2, p2.Len() - 8)
+	let truncPages: List[List[U8]] = [p1, p2Trunc]
+	let truncBytes = BuildSyntheticInt64Parquet(truncPages, false, 5, 5, 5, -1)
+	match ReadParquet(truncBytes) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	// 5. Page header num_values exceeds remaining column chunk num_values -> explicit error.
+	let pOver = BuildSyntheticInt64Page(false, 5 as I32, [.Some(1), .Some(2), .Some(3), .Some(4), .Some(5)])
+	let overPages: List[List[U8]] = [pOver]
+	let overBytes = BuildSyntheticInt64Parquet(overPages, false, 3, 3, 3, -1)
+	match ReadParquet(overBytes) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	// 6. Column chunk exhausted before num_values decoded -> explicit error (does not read next/footer).
+	let pShort = BuildSyntheticInt64Page(false, 2 as I32, [.Some(1), .Some(2)])
+	let shortPages: List[List[U8]] = [pShort]
+	let shortBytes = BuildSyntheticInt64Parquet(shortPages, false, 3, 3, 3, -1)
+	match ReadParquet(shortBytes) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	// 7. Row group rows disagree with file num_rows / chunk num_values.
+	let mismatchBytes = BuildSyntheticInt64Parquet(pages, false, 4, 5, 5, -1)
+	match ReadParquet(mismatchBytes) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+	let numValuesMismatch = BuildSyntheticInt64Parquet(pages, false, 5, 5, 4, -1)
+	match ReadParquet(numValuesMismatch) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	// 8. total_compressed_size exceeding data region -> explicit error.
+	let oversizedChunk = BuildSyntheticInt64Parquet(pages, false, 5, 5, 5, 100000)
+	match ReadParquet(oversizedChunk) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+}
