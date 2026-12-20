@@ -1,0 +1,93 @@
+//! Internal wire-format helpers and named protocol constants shared across `dataframe`.
+
+// IEEE 754 binary64 bit layout constants (IEEE 754-2008 §3.6).
+const IEEE754_F64_EXP_SHIFT: U64 = 52u64
+const IEEE754_F64_EXP_MASK: U64 = 0x7FFu64
+const IEEE754_F64_MANT_MASK: U64 = 0xFFFFFFFFFFFFFu64
+
+// LEB128 unsigned varint shift bounds (7 bits per byte; 5 bytes max for U32, 10 for U64).
+const VARINT32_MAX_SHIFT: U32 = 35u32
+const VARINT64_MAX_SHIFT: U64 = 70u64
+
+// Apache Thrift Compact Protocol nesting guard.
+const THRIFT_MAX_NESTING_DEPTH: I64 = 64
+
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	let n = src.Len()
+	for i < n {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, length: I64) {
+	var i: I64 = 0
+	for i < length {
+		dst.Push(src[start + i])
+		i += 1
+	}
+}
+
+fun AppendStringBytes(dst: List[U8], s: String) {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+fun AppendLeU16(buf: List[U8], v: U16) {
+	buf.Push((v & 0xFFu16) as U8)
+	buf.Push((v >> 8u16 & 0xFFu16) as U8)
+}
+
+fun AppendLeU32(buf: List[U8], v: U32) {
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push((v >> 16u32 & 0xFFu32) as U8)
+	buf.Push((v >> 24u32 & 0xFFu32) as U8)
+}
+
+fun AppendLeU64(buf: List[U8], v: U64) {
+	buf.Push((v & 0xFFu64) as U8)
+	buf.Push((v >> 8u64 & 0xFFu64) as U8)
+	buf.Push((v >> 16u64 & 0xFFu64) as U8)
+	buf.Push((v >> 24u64 & 0xFFu64) as U8)
+	buf.Push((v >> 32u64 & 0xFFu64) as U8)
+	buf.Push((v >> 40u64 & 0xFFu64) as U8)
+	buf.Push((v >> 48u64 & 0xFFu64) as U8)
+	buf.Push((v >> 56u64 & 0xFFu64) as U8)
+}
+
+fun ReadLeU16(data: List[U8], pos: I64) -> U16 {
+	data[pos] as U16 | data[pos + 1] as U16 << 8u16
+}
+
+fun ReadLeU32(data: List[U8], pos: I64) -> U32 {
+	data[pos] as U32 | data[pos + 1] as U32 << 8u32 | data[pos + 2] as U32 << 16u32 | data[pos + 3] as U32 << 24u32
+}
+
+fun ReadLeU64(data: List[U8], pos: I64) -> U64 {
+	let lo = ReadLeU32(data, pos) as U64
+	let hi = ReadLeU32(data, pos + 4) as U64
+	lo | hi << 32u64
+}
+
+fun ReadVarint32At(data: List[U8], startPos: I64, endPos: I64, errKind: DataFrameErrorKind, errMsg: String) -> struct(U32, I64) ! DataFrameError {
+	var pos = startPos
+	var result: U32 = 0u32
+	var shift: U32 = 0u32
+	for {
+		if pos >= endPos || shift >= VARINT32_MAX_SHIFT {
+			return .Err(DataFrameError.New(errKind, errMsg))
+		}
+		let b = data[pos]
+		pos += 1
+		result = result | (b & 0x7Fu8) as U32 << shift
+		if b & 0x80u8 == 0u8 { return .Ok(.(result, pos)) }
+		shift += 7u32
+	}
+	.Err(DataFrameError.New(errKind, errMsg))
+}

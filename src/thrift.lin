@@ -213,31 +213,17 @@ def ThriftWriter {
 	/// Writes an IEEE-754 double in 8-byte little-endian order per Thrift Compact Protocol.
 
 	pub fun WriteDouble(var self, val: F64) {
-		let bits = F64ToBits(val)
-		self.buf.Push((bits & 0xFFu64) as U8)
-		self.buf.Push((bits >> 8u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 16u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 24u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 32u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 40u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 48u64 & 0xFFu64) as U8)
-		self.buf.Push((bits >> 56u64 & 0xFFu64) as U8)
+		AppendLeU64(self.buf, F64ToBits(val))
 	}
 
 	pub fun WriteBinary(var self, data: List[U8]) {
 		AppendVarint32(self.buf, data.Len() as U32)
-		for b in data {
-			self.buf.Push(b)
-		}
+		AppendBytes(self.buf, data)
 	}
 
 	pub fun WriteString(var self, s: String) {
 		AppendVarint32(self.buf, s.Len() as U32)
-		var i: I64 = 0
-		for i < s.Len() {
-			self.buf.Push(s.ByteAt(i))
-			i += 1
-		}
+		AppendStringBytes(self.buf, s)
 	}
 }
 
@@ -245,6 +231,7 @@ def ThriftWriter {
 pub struct ThriftReader {
 	data: List[U8]
 	pos: I64
+	end: I64
 	lastFieldStack: List[I16]
 	lastFieldId: I16
 }
@@ -254,6 +241,7 @@ def ThriftReader {
 		ThriftReader{
 			data: data
 			pos: 0
+			end: data.Len()
 			lastFieldStack: []
 			lastFieldId: 0 as I16
 		}
@@ -263,6 +251,24 @@ def ThriftReader {
 		ThriftReader{
 			data: data
 			pos: offset
+			end: data.Len()
+			lastFieldStack: []
+			lastFieldId: 0 as I16
+		}
+	}
+
+	pub fun NewRange(data: List[U8], offset: I64, end: I64) -> ThriftReader {
+		let clampedEnd = if end > data.Len() {
+			data.Len()
+		} else if end < offset {
+			offset
+		} else {
+			end
+		}
+		ThriftReader{
+			data: data
+			pos: offset
+			end: clampedEnd
 			lastFieldStack: []
 			lastFieldId: 0 as I16
 		}
@@ -273,11 +279,11 @@ def ThriftReader {
 	}
 
 	pub fun Remaining(self) -> I64 {
-		self.data.Len() - self.pos
+		self.end - self.pos
 	}
 
 	pub fun ReadByteRaw(var self) -> U8 ! DataFrameError {
-		if self.pos >= self.data.Len() {
+		if self.pos >= self.end {
 			return .Err(DataFrameError.ThriftError("unexpected EOF in Thrift stream"))
 		}
 		let b = self.data[self.pos]
@@ -286,25 +292,16 @@ def ThriftReader {
 	}
 
 	pub fun ReadVarint32(var self) -> U32 ! DataFrameError {
-		var result: U32 = 0u32
-		var shift: U32 = 0u32
-		for {
-			if shift >= 35u32 {
-				return .Err(DataFrameError.ThriftError("varint32 overflow"))
-			}
-			let b = try self.ReadByteRaw()
-			result = result | (b & 0x7Fu8) as U32 << shift
-			if b & 0x80u8 == 0u8 { return .Ok(result) }
-			shift += 7u32
-		}
-		.Err(DataFrameError.ThriftError("varint32 decode failed"))
+		let pair = try ReadVarint32At(self.data, self.pos, self.end, .ThriftError, "varint32 overflow or EOF")
+		self.pos = pair.1
+		.Ok(pair.0)
 	}
 
 	pub fun ReadVarint64(var self) -> U64 ! DataFrameError {
 		var result: U64 = 0u64
 		var shift: U64 = 0u64
 		for {
-			if shift >= 70u64 {
+			if shift >= VARINT64_MAX_SHIFT {
 				return .Err(DataFrameError.ThriftError("varint64 overflow"))
 			}
 			let b = try self.ReadByteRaw()
@@ -372,34 +369,22 @@ def ThriftReader {
 	}
 
 	pub fun ReadDouble(var self) -> F64 ! DataFrameError {
-		if self.pos + 8 > self.data.Len() {
+		if self.pos + 8 > self.end {
 			return .Err(DataFrameError.ThriftError("unexpected EOF reading double"))
 		}
-		let b0 = self.data[self.pos] as U64
-		let b1 = self.data[self.pos + 1] as U64
-		let b2 = self.data[self.pos + 2] as U64
-		let b3 = self.data[self.pos + 3] as U64
-		let b4 = self.data[self.pos + 4] as U64
-		let b5 = self.data[self.pos + 5] as U64
-		let b6 = self.data[self.pos + 6] as U64
-		let b7 = self.data[self.pos + 7] as U64
+		let bits = ReadLeU64(self.data, self.pos)
 		self.pos += 8
-		let bits = b0 | b1 << 8u64 | b2 << 16u64 | b3 << 24u64 | b4 << 32u64 | b5 << 40u64 | b6 << 48u64 | b7 << 56u64
 		.Ok(F64FromBits(bits))
 	}
 
 	pub fun ReadBinary(var self) -> List[U8] ! DataFrameError {
 		let ulen = try self.ReadVarint32()
 		let len = ulen as I64
-		if len < 0 || self.pos + len > self.data.Len() {
+		if len < 0 || self.pos + len > self.end {
 			return .Err(DataFrameError.ThriftError("binary field exceeds buffer bounds"))
 		}
 		let out: List[U8] = []
-		var i: I64 = 0
-		for i < len {
-			out.Push(self.data[self.pos + i])
-			i += 1
-		}
+		AppendBytesRange(out, self.data, self.pos, len)
 		self.pos += len
 		.Ok(out)
 	}
@@ -407,7 +392,7 @@ def ThriftReader {
 	pub fun ReadString(var self) -> String ! DataFrameError {
 		let ulen = try self.ReadVarint32()
 		let len = ulen as I64
-		if len < 0 || self.pos + len > self.data.Len() {
+		if len < 0 || self.pos + len > self.end {
 			return .Err(DataFrameError.ThriftError("string field exceeds buffer bounds"))
 		}
 		let sb = StringBuilder.New()
@@ -448,77 +433,77 @@ def ThriftReader {
 	}
 
 	fun SkipDepth(var self, fieldType: U8, depth: I64) -> Unit ! DataFrameError {
-		if depth > 64 {
+		if depth > THRIFT_MAX_NESTING_DEPTH {
 			return .Err(DataFrameError.ThriftError("maximum Thrift nesting depth exceeded"))
 		}
-		if fieldType == THRIFT_BOOL_TRUE || fieldType == THRIFT_BOOL_FALSE {
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_BYTE {
-			_ = try self.ReadByteRaw()
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_I16 || fieldType == THRIFT_I32 {
-			_ = try self.ReadVarint32()
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_I64 {
-			_ = try self.ReadVarint64()
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_DOUBLE {
-			_ = try self.ReadDouble()
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_BINARY {
-			let len = try self.ReadVarint32() as I64
-			if len < 0 || self.pos + len > self.data.Len() {
-				return .Err(DataFrameError.ThriftError("truncated binary while skipping"))
+		match fieldType as I64 {
+			1 | 2 => .Ok(.()) // THRIFT_BOOL_TRUE / THRIFT_BOOL_FALSE
+			3 => { // THRIFT_BYTE
+				_ = try self.ReadByteRaw()
+				.Ok(.())
 			}
-			self.pos += len
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_LIST || fieldType == THRIFT_SET {
-			let hdr = try self.ReadListHeader()
-			var i: I64 = 0
-			for i < hdr.size {
-				if hdr.elemType == THRIFT_BOOL_TRUE || hdr.elemType == THRIFT_BOOL_FALSE {
-					_ = try self.ReadByteRaw()
-				} else {
-					try self.SkipDepth(hdr.elemType, depth + 1)
+			4 | 5 => { // THRIFT_I16 / THRIFT_I32
+				_ = try self.ReadVarint32()
+				.Ok(.())
+			}
+			6 => { // THRIFT_I64
+				_ = try self.ReadVarint64()
+				.Ok(.())
+			}
+			7 => { // THRIFT_DOUBLE
+				_ = try self.ReadDouble()
+				.Ok(.())
+			}
+			8 => { // THRIFT_BINARY
+				let len = try self.ReadVarint32() as I64
+				if len < 0 || self.pos + len > self.end {
+					return .Err(DataFrameError.ThriftError("truncated binary while skipping"))
 				}
-				i += 1
+				self.pos += len
+				.Ok(.())
 			}
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_MAP {
-			let hdr = try self.ReadMapHeader()
-			var i: I64 = 0
-			for i < hdr.size {
-				if hdr.keyType == THRIFT_BOOL_TRUE || hdr.keyType == THRIFT_BOOL_FALSE {
-					_ = try self.ReadByteRaw()
-				} else {
-					try self.SkipDepth(hdr.keyType, depth + 1)
+			9 | 10 => { // THRIFT_LIST / THRIFT_SET
+				let hdr = try self.ReadListHeader()
+				var i: I64 = 0
+				for i < hdr.size {
+					if hdr.elemType == THRIFT_BOOL_TRUE || hdr.elemType == THRIFT_BOOL_FALSE {
+						_ = try self.ReadByteRaw()
+					} else {
+						try self.SkipDepth(hdr.elemType, depth + 1)
+					}
+					i += 1
 				}
-				if hdr.valType == THRIFT_BOOL_TRUE || hdr.valType == THRIFT_BOOL_FALSE {
-					_ = try self.ReadByteRaw()
-				} else {
-					try self.SkipDepth(hdr.valType, depth + 1)
+				.Ok(.())
+			}
+			11 => { // THRIFT_MAP
+				let hdr = try self.ReadMapHeader()
+				var i: I64 = 0
+				for i < hdr.size {
+					if hdr.keyType == THRIFT_BOOL_TRUE || hdr.keyType == THRIFT_BOOL_FALSE {
+						_ = try self.ReadByteRaw()
+					} else {
+						try self.SkipDepth(hdr.keyType, depth + 1)
+					}
+					if hdr.valType == THRIFT_BOOL_TRUE || hdr.valType == THRIFT_BOOL_FALSE {
+						_ = try self.ReadByteRaw()
+					} else {
+						try self.SkipDepth(hdr.valType, depth + 1)
+					}
+					i += 1
 				}
-				i += 1
+				.Ok(.())
 			}
-			return .Ok(.())
-		}
-		if fieldType == THRIFT_STRUCT {
-			self.BeginStruct()
-			for {
-				let fh = try self.ReadFieldHeader()
-				if fh.stop { break }
-				try self.SkipDepth(fh.fieldType, depth + 1)
+			12 => { // THRIFT_STRUCT
+				self.BeginStruct()
+				for {
+					let fh = try self.ReadFieldHeader()
+					if fh.stop { break }
+					try self.SkipDepth(fh.fieldType, depth + 1)
+				}
+				self.EndStruct()
+				.Ok(.())
 			}
-			self.EndStruct()
-			return .Ok(.())
+			_ => .Err(DataFrameError.ThriftError("unknown Thrift Compact field type"))
 		}
-		.Err(DataFrameError.ThriftError("unknown Thrift Compact field type"))
 	}
 }

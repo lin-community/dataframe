@@ -71,7 +71,18 @@ def CsvOptions {
 /// Columnar two-dimensional table composed of equal-length named `Series`.
 pub struct DataFrame {
 	columns: List[Series]
+	colIndex: Map[String, I64]
 	numRows: I64
+}
+
+fun BuildColIndex(columns: List[Series]) -> Map[String, I64] {
+	let idx: Map[String, I64] = [:]
+	var i: I64 = 0
+	for i < columns.Len() {
+		idx.Set(columns[i].name, i)
+		i += 1
+	}
+	idx
 }
 
 /// Intermediate grouping view returned by `DataFrame.GroupBy`.
@@ -258,53 +269,116 @@ fun IsNullToken(s: String) -> Bool {
 	t.Len() == 0 || t == "null" || t == "NULL" || t == "NA" || t == "NaN"
 }
 
-// --- Stable Merge Sort of Row Indices ---
+// --- Single-Buffer Stable Merge Sort of Row Indices ---
+
+fun MergeSortRange(col: Series, buf: List[I64], aux: List[I64], lo: I64, hi: I64, ascending: Bool) {
+	if hi - lo <= 1 { return }
+	let mid = lo + (hi - lo) / 2
+	MergeSortRange(col, buf, aux, lo, mid, ascending)
+	MergeSortRange(col, buf, aux, mid, hi, ascending)
+
+	var li = lo
+	var ri = mid
+	var k = lo
+	for li < mid && ri < hi {
+		if col.CompareRows(buf[li], buf[ri], ascending) <= 0 {
+			aux[k] = buf[li]
+			li += 1
+		} else {
+			aux[k] = buf[ri]
+			ri += 1
+		}
+		k += 1
+	}
+	for li < mid {
+		aux[k] = buf[li]
+		li += 1
+		k += 1
+	}
+	for ri < hi {
+		aux[k] = buf[ri]
+		ri += 1
+		k += 1
+	}
+	var i = lo
+	for i < hi {
+		buf[i] = aux[i]
+		i += 1
+	}
+}
+
+fun MergeSortRangeInt64(valid: List[Bool], data: List[I64], buf: List[I64], aux: List[I64], lo: I64, hi: I64, ascending: Bool) {
+	if hi - lo <= 1 { return }
+	let mid = lo + (hi - lo) / 2
+	MergeSortRangeInt64(valid, data, buf, aux, lo, mid, ascending)
+	MergeSortRangeInt64(valid, data, buf, aux, mid, hi, ascending)
+
+	var li = lo
+	var ri = mid
+	var k = lo
+	for li < mid && ri < hi {
+		let aIdx = buf[li]
+		let bIdx = buf[ri]
+		let vA = valid[aIdx]
+		let vB = valid[bIdx]
+		var takeLeft = false
+		if !vA && !vB {
+			takeLeft = true
+		} else if !vA {
+			takeLeft = false
+		} else if !vB {
+			takeLeft = true
+		} else if ascending {
+			takeLeft = data[aIdx] <= data[bIdx]
+		} else {
+			takeLeft = data[aIdx] >= data[bIdx]
+		}
+		if takeLeft {
+			aux[k] = aIdx
+			li += 1
+		} else {
+			aux[k] = bIdx
+			ri += 1
+		}
+		k += 1
+	}
+	for li < mid {
+		aux[k] = buf[li]
+		li += 1
+		k += 1
+	}
+	for ri < hi {
+		aux[k] = buf[ri]
+		ri += 1
+		k += 1
+	}
+	var i = lo
+	for i < hi {
+		buf[i] = aux[i]
+		i += 1
+	}
+}
 
 fun MergeSortIndices(col: Series, indices: List[I64], ascending: Bool) -> List[I64] {
 	let n = indices.Len()
 	if n <= 1 { return indices }
-	let mid = n / 2
-	let leftIn: List[I64] = []
-	let rightIn: List[I64] = []
+	let aux: List[I64] = []
 	var i: I64 = 0
-	for i < mid {
-		leftIn.Push(indices[i])
-		i += 1
-	}
 	for i < n {
-		rightIn.Push(indices[i])
+		aux.Push(0)
 		i += 1
 	}
-	let left = MergeSortIndices(col, leftIn, ascending)
-	let right = MergeSortIndices(col, rightIn, ascending)
-
-	let merged: List[I64] = []
-	var li: I64 = 0
-	var ri: I64 = 0
-	for li < left.Len() && ri < right.Len() {
-		if col.CompareRows(left[li], right[ri], ascending) <= 0 {
-			merged.Push(left[li])
-			li += 1
-		} else {
-			merged.Push(right[ri])
-			ri += 1
-		}
+	match col.dtype {
+		.Int64 => MergeSortRangeInt64(col.validity, col.RawInt64(), indices, aux, 0, n, ascending)
+		_ => MergeSortRange(col, indices, aux, 0, n, ascending)
 	}
-	for li < left.Len() {
-		merged.Push(left[li])
-		li += 1
-	}
-	for ri < right.Len() {
-		merged.Push(right[ri])
-		ri += 1
-	}
-	merged
+	indices
 }
 
 def DataFrame {
 	/// Creates an empty `DataFrame` with 0 columns and 0 rows.
 	pub fun Empty() -> DataFrame {
-		DataFrame{ columns: []; numRows: 0 }
+		DataFrame{ columns: []; colIndex: [:]; numRows: 0 }
 	}
 
 	/// Creates a `DataFrame` from a list of named `Series`, validating unique names and equal row counts.
@@ -312,7 +386,7 @@ def DataFrame {
 	pub fun New(columns: List[Series]) -> DataFrame ! DataFrameError {
 		if columns.Len() == 0 { return .Ok(DataFrame.Empty()) }
 		let expectedRows = columns[0].Len()
-		let seen: Map[String, Bool] = [:]
+		let colIndex: Map[String, I64] = [:]
 		let copy: List[Series] = []
 		var i: I64 = 0
 		for i < columns.Len() {
@@ -320,15 +394,17 @@ def DataFrame {
 			if col.name.Len() == 0 {
 				return .Err(DataFrameError.InvalidArgument("column name must not be empty"))
 			}
-			if seen.Has(col.name) { return .Err(DataFrameError.DuplicateColumn(col.name)) }
+			if colIndex.Has(col.name) {
+				return .Err(DataFrameError.DuplicateColumn(col.name))
+			}
 			if col.Len() != expectedRows {
 				return .Err(DataFrameError.LengthMismatch("column \"" + col.name + "\" length does not match DataFrame row count"))
 			}
-			seen.Set(col.name, true)
+			colIndex.Set(col.name, i)
 			copy.Push(col)
 			i += 1
 		}
-		.Ok(DataFrame{ columns: copy; numRows: expectedRows })
+		.Ok(DataFrame{ columns: copy; colIndex: colIndex; numRows: expectedRows })
 	}
 
 	/// Returns the number of rows.
@@ -353,22 +429,19 @@ def DataFrame {
 		out
 	}
 
-	/// Returns `true` if a column with `name` exists.
+	/// Returns `true` if a column with `name` exists (O(1) cached lookup).
 
 	pub fun HasColumn(self, name: String) -> Bool {
-		for col in self.columns {
-			if col.name == name { return true }
-		}
-		false
+		self.colIndex.Has(name)
 	}
 
-	/// Returns the `Series` named `name`.
+	/// Returns the `Series` named `name` (O(1) cached lookup).
 
 	pub fun Column(self, name: String) -> Series ! DataFrameError {
-		for col in self.columns {
-			if col.name == name { return .Ok(col) }
+		match self.colIndex.Get(name) {
+			.Some(idx) => .Ok(self.columns[idx])
+			.None => .Err(DataFrameError.ColumnNotFound(name))
 		}
-		.Err(DataFrameError.ColumnNotFound(name))
 	}
 
 	/// Returns the `Series` at positional index `idx`.
@@ -508,7 +581,7 @@ def DataFrame {
 			next.Push(s)
 			i += 1
 		}
-		DataFrame{ columns: next; numRows: rows }
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: rows }
 	}
 
 	/// Gathers rows by index list.
@@ -518,7 +591,7 @@ def DataFrame {
 		for col in self.columns {
 			next.Push(col.Take(indices))
 		}
-		DataFrame{ columns: next; numRows: indices.Len() }
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: indices.Len() }
 	}
 
 	/// Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
@@ -711,11 +784,10 @@ def DataFrame {
 				_ => false
 			}
 			if isNum {
-				let vals: List[?F64] = [.Some(col.ValidCount() as F64), .Some(col.NullCount() as F64), col.Mean(), col.Std(), col.Min(), col.Max()]
-				cols.Push(Series.FromOptFloat64(col.name, vals))
+				cols.Push(Series.FromOptFloat64(col.name, col.DescribeNumericValues()))
 			}
 		}
-		DataFrame{ columns: cols; numRows: 6 }
+		DataFrame{ columns: cols; colIndex: BuildColIndex(cols); numRows: 6 }
 	}
 
 	/// Formats this `DataFrame` as an aligned ASCII box table including column names and data types.
@@ -990,6 +1062,12 @@ def DataFrame {
 	pub fun FromParquet(data: List[U8]) -> DataFrame ! DataFrameError {
 		ReadParquet(data)
 	}
+
+	/// Decodes an Apache Parquet byte buffer with explicit read options (projection, row-group memory limit).
+
+	pub fun FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame ! DataFrameError {
+		ReadParquetWith(data, opts)
+	}
 }
 
 fun BuildJoinedFrame(left: DataFrame, right: DataFrame, rightKey: String, leftRows: List[I64], rightRows: List[I64]) -> DataFrame ! DataFrameError {
@@ -1028,30 +1106,36 @@ def GroupBy {
 			keySeries.Push(ks)
 		}
 
-		let groupOrder: List[String] = []
-		let groupRows: Map[String, List[I64]] = [:]
+		let groupIdxMap: Map[String, I64] = [:]
+		let groupBuckets: List[List[I64]] = []
 		let groupRepRow: List[I64] = []
+		let singleKey = keySeries.Len() == 1
 
 		var r: I64 = 0
 		for r < self.df.numRows {
-			let kb = StringBuilder.New()
-			var ki: I64 = 0
-			for ki < keySeries.Len() {
-				if ki > 0 {
-					kb.Append("\x1F")
+			let key = if singleKey {
+				keySeries[0].KeyString(r)
+			} else {
+				let kb = StringBuilder.New()
+				var ki: I64 = 0
+				for ki < keySeries.Len() {
+					if ki > 0 {
+						kb.Append("\x1F")
+					}
+					kb.Append(keySeries[ki].KeyString(r))
+					ki += 1
 				}
-				kb.Append(keySeries[ki].KeyString(r))
-				ki += 1
+				kb.Build()
 			}
-			let key = kb.Build()
-			match groupRows.Get(key) {
-				.Some(bucket) => {
-					bucket.Push(r)
+			match groupIdxMap.Get(key) {
+				.Some(gIdx) => {
+					groupBuckets[gIdx].Push(r)
 				}
 				.None => {
+					let gIdx = groupBuckets.Len()
+					groupIdxMap.Set(key, gIdx)
 					let bucket: List[I64] = [r]
-					groupRows.Set(key, bucket)
-					groupOrder.Push(key)
+					groupBuckets.Push(bucket)
 					groupRepRow.Push(r)
 				}
 			}
@@ -1064,113 +1148,194 @@ def GroupBy {
 			outCols.Push(ks.Take(groupRepRow))
 		}
 
-		// Compute each aggregation spec
+		let numGroups = groupBuckets.Len()
+		// Compute each aggregation spec directly from indexed buckets (no secondary map lookups or Option boxing)
 		for sp in specs {
 			let srcCol = try self.df.Column(sp.column)
 			let outName = if sp.alias.Len() > 0 { sp.alias } else { sp.column + "_" + sp.kind.ToString() }
+			let valid = srcCol.validity
 
 			match sp.kind {
 				.Count => {
 					let counts: List[I64] = []
-					for gk in groupOrder {
-						match groupRows.Get(gk) {
-							.Some(rows) => {
-								var cnt: I64 = 0
-								for rowIdx in rows {
-									if !srcCol.IsNull(rowIdx) {
-										cnt += 1
-									}
-								}
-								counts.Push(cnt)
+					var gi: I64 = 0
+					for gi < numGroups {
+						let rows = groupBuckets[gi]
+						var cnt: I64 = 0
+						var ri: I64 = 0
+						for ri < rows.Len() {
+							if valid[rows[ri]] {
+								cnt += 1
 							}
-							.None => counts.Push(0)
+							ri += 1
 						}
+						counts.Push(cnt)
+						gi += 1
 					}
-					outCols.Push(Series.FromInt64(outName, counts))
+					outCols.Push(SeriesFromInt64Raw(outName, counts, MakeAllValid(numGroups)))
 				}
 				.Sum => {
-					let sums: List[?F64] = []
-					for gk in groupOrder {
-						match groupRows.Get(gk) {
-							.Some(rows) => {
-								var acc: F64 = 0.0
-								var found = false
-								for rowIdx in rows {
-									if let .Some(v) = srcCol.GetFloat64(rowIdx) {
-										acc += v
+					let data: List[F64] = []
+					let outValid: List[Bool] = []
+					let isInt = match srcCol.dtype {
+						.Int64 => true
+						_ => false
+					}
+					let isFlt = match srcCol.dtype {
+						.Float64 => true
+						_ => false
+					}
+					let rawI = srcCol.RawInt64()
+					let rawF = srcCol.RawFloat64()
+					var gi: I64 = 0
+					for gi < numGroups {
+						if !isInt && !isFlt {
+							data.Push(0.0)
+							outValid.Push(false)
+						} else {
+							let rows = groupBuckets[gi]
+							var acc: F64 = 0.0
+							var found = false
+							var ri: I64 = 0
+							for ri < rows.Len() {
+								let rowIdx = rows[ri]
+								if valid[rowIdx] {
+									acc += if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									found = true
+								}
+								ri += 1
+							}
+							data.Push(if found { acc } else { 0.0 })
+							outValid.Push(found)
+						}
+						gi += 1
+					}
+					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
+				}
+				.Mean => {
+					let data: List[F64] = []
+					let outValid: List[Bool] = []
+					let isInt = match srcCol.dtype {
+						.Int64 => true
+						_ => false
+					}
+					let isFlt = match srcCol.dtype {
+						.Float64 => true
+						_ => false
+					}
+					let rawI = srcCol.RawInt64()
+					let rawF = srcCol.RawFloat64()
+					var gi: I64 = 0
+					for gi < numGroups {
+						if !isInt && !isFlt {
+							data.Push(0.0)
+							outValid.Push(false)
+						} else {
+							let rows = groupBuckets[gi]
+							var acc: F64 = 0.0
+							var cnt: I64 = 0
+							var ri: I64 = 0
+							for ri < rows.Len() {
+								let rowIdx = rows[ri]
+								if valid[rowIdx] {
+									acc += if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									cnt += 1
+								}
+								ri += 1
+							}
+							if cnt > 0 {
+								data.Push(acc / cnt as F64)
+								outValid.Push(true)
+							} else {
+								data.Push(0.0)
+								outValid.Push(false)
+							}
+						}
+						gi += 1
+					}
+					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
+				}
+				.Min => {
+					let data: List[F64] = []
+					let outValid: List[Bool] = []
+					let isInt = match srcCol.dtype {
+						.Int64 => true
+						_ => false
+					}
+					let isFlt = match srcCol.dtype {
+						.Float64 => true
+						_ => false
+					}
+					let rawI = srcCol.RawInt64()
+					let rawF = srcCol.RawFloat64()
+					var gi: I64 = 0
+					for gi < numGroups {
+						if !isInt && !isFlt {
+							data.Push(0.0)
+							outValid.Push(false)
+						} else {
+							let rows = groupBuckets[gi]
+							var best: F64 = 0.0
+							var found = false
+							var ri: I64 = 0
+							for ri < rows.Len() {
+								let rowIdx = rows[ri]
+								if valid[rowIdx] {
+									let v = if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									if !found || v < best {
+										best = v
 										found = true
 									}
 								}
-								sums.Push(if found { .Some(acc) } else { .None })
+								ri += 1
 							}
-							.None => sums.Push(.None)
+							data.Push(if found { best } else { 0.0 })
+							outValid.Push(found)
 						}
+						gi += 1
 					}
-					outCols.Push(Series.FromOptFloat64(outName, sums))
-				}
-				.Mean => {
-					let means: List[?F64] = []
-					for gk in groupOrder {
-						match groupRows.Get(gk) {
-							.Some(rows) => {
-								var acc: F64 = 0.0
-								var cnt: I64 = 0
-								for rowIdx in rows {
-									if let .Some(v) = srcCol.GetFloat64(rowIdx) {
-										acc += v
-										cnt += 1
-									}
-								}
-								means.Push(if cnt > 0 { .Some(acc / cnt as F64) } else { .None })
-							}
-							.None => means.Push(.None)
-						}
-					}
-					outCols.Push(Series.FromOptFloat64(outName, means))
-				}
-				.Min => {
-					let mins: List[?F64] = []
-					for gk in groupOrder {
-						match groupRows.Get(gk) {
-							.Some(rows) => {
-								var best: F64 = 0.0
-								var found = false
-								for rowIdx in rows {
-									if let .Some(v) = srcCol.GetFloat64(rowIdx) {
-										if !found || v < best {
-											best = v
-											found = true
-										}
-									}
-								}
-								mins.Push(if found { .Some(best) } else { .None })
-							}
-							.None => mins.Push(.None)
-						}
-					}
-					outCols.Push(Series.FromOptFloat64(outName, mins))
+					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
 				}
 				.Max => {
-					let maxs: List[?F64] = []
-					for gk in groupOrder {
-						match groupRows.Get(gk) {
-							.Some(rows) => {
-								var best: F64 = 0.0
-								var found = false
-								for rowIdx in rows {
-									if let .Some(v) = srcCol.GetFloat64(rowIdx) {
-										if !found || v > best {
-											best = v
-											found = true
-										}
+					let data: List[F64] = []
+					let outValid: List[Bool] = []
+					let isInt = match srcCol.dtype {
+						.Int64 => true
+						_ => false
+					}
+					let isFlt = match srcCol.dtype {
+						.Float64 => true
+						_ => false
+					}
+					let rawI = srcCol.RawInt64()
+					let rawF = srcCol.RawFloat64()
+					var gi: I64 = 0
+					for gi < numGroups {
+						if !isInt && !isFlt {
+							data.Push(0.0)
+							outValid.Push(false)
+						} else {
+							let rows = groupBuckets[gi]
+							var best: F64 = 0.0
+							var found = false
+							var ri: I64 = 0
+							for ri < rows.Len() {
+								let rowIdx = rows[ri]
+								if valid[rowIdx] {
+									let v = if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									if !found || v > best {
+										best = v
+										found = true
 									}
 								}
-								maxs.Push(if found { .Some(best) } else { .None })
+								ri += 1
 							}
-							.None => maxs.Push(.None)
+							data.Push(if found { best } else { 0.0 })
+							outValid.Push(found)
 						}
+						gi += 1
 					}
-					outCols.Push(Series.FromOptFloat64(outName, maxs))
+					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
 				}
 			}
 		}
@@ -1571,17 +1736,18 @@ def NdJsonParser {
 		.Err(DataFrameError.ParseError("ndjson: unsupported JSON value (expected primitive)"))
 	}
 
-	fun ParseObject(var self) -> Map[String, Scalar] ! DataFrameError {
+	fun ParseObjectOrdered(var self) -> struct(Map[String, Scalar], List[String]) ! DataFrameError {
 		self.SkipWs()
 		if self.pos >= self.src.Len() || self.src.ByteAt(self.pos) != b'{' {
 			return .Err(DataFrameError.ParseError("ndjson: expected '{'"))
 		}
 		self.pos += 1
 		let obj: Map[String, Scalar] = [:]
+		let keys: List[String] = []
 		self.SkipWs()
 		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'}' {
 			self.pos += 1
-			return .Ok(obj)
+			return .Ok(.(obj, keys))
 		}
 		for {
 			self.SkipWs()
@@ -1593,6 +1759,7 @@ def NdJsonParser {
 			self.pos += 1
 			let val = try self.ParseScalar()
 			obj.Set(key, val)
+			keys.Push(key)
 			self.SkipWs()
 			if self.pos >= self.src.Len() {
 				return .Err(DataFrameError.ParseError("ndjson: unterminated object"))
@@ -1608,7 +1775,7 @@ def NdJsonParser {
 			}
 			return .Err(DataFrameError.ParseError("ndjson: expected ',' or '}'"))
 		}
-		.Ok(obj)
+		.Ok(.(obj, keys))
 	}
 }
 
@@ -1659,19 +1826,18 @@ fun ParseJsonLinesToDataFrame(input: String) -> DataFrame ! DataFrameError {
 			let line = TrimAscii(input.Slice(lineStart, i))
 			if line.Len() > 0 {
 				var parser = NdJsonParser{ src: line; pos: 0 }
-				let obj = try parser.ParseObject()
+				let parsed = try parser.ParseObjectOrdered()
 				parser.SkipWs()
 				if parser.pos != line.Len() {
 					return .Err(DataFrameError.ParseError("ndjson: trailing characters after JSON object"))
 				}
-				// Capture keys in deterministic parse order by scanning keys from obj
-				for k in ExtractJsonObjectKeys(line) {
+				for k in parsed.1 {
 					if !seenCols.Has(k) {
 						seenCols.Set(k, true)
 						colOrder.Push(k)
 					}
 				}
-				rowMaps.Push(obj)
+				rowMaps.Push(parsed.0)
 			}
 			lineStart = i + 1
 		}
@@ -1773,35 +1939,4 @@ fun ParseJsonLinesToDataFrame(input: String) -> DataFrame ! DataFrameError {
 	}
 
 	DataFrame.New(cols)
-}
-
-fun ExtractJsonObjectKeys(line: String) -> List[String] {
-	let keys: List[String] = []
-	var p = NdJsonParser{ src: line; pos: 0 }
-	p.SkipWs()
-	if p.pos >= line.Len() || line.ByteAt(p.pos) != b'{' { return keys }
-	p.pos += 1
-	p.SkipWs()
-	if p.pos < line.Len() && line.ByteAt(p.pos) == b'}' { return keys }
-	for p.pos < line.Len() {
-		p.SkipWs()
-		match p.ParseString() {
-			.Ok(k) => keys.Push(k)
-			.Err(_) => break
-		}
-		p.SkipWs()
-		if p.pos >= line.Len() || line.ByteAt(p.pos) != b':' { break }
-		p.pos += 1
-		match p.ParseScalar() {
-			.Ok(_) => {}
-			.Err(_) => break
-		}
-		p.SkipWs()
-		if p.pos < line.Len() && line.ByteAt(p.pos) == b',' {
-			p.pos += 1
-		} else {
-			break
-		}
-	}
-	keys
 }
