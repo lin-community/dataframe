@@ -1,0 +1,524 @@
+//! Pure-Lin Apache Thrift Compact Protocol (`TCompactProtocol`) encoder and decoder.
+
+pub const THRIFT_STOP: U8 = 0u8
+pub const THRIFT_BOOL_TRUE: U8 = 1u8
+pub const THRIFT_BOOL_FALSE: U8 = 2u8
+pub const THRIFT_BYTE: U8 = 3u8
+pub const THRIFT_I16: U8 = 4u8
+pub const THRIFT_I32: U8 = 5u8
+pub const THRIFT_I64: U8 = 6u8
+pub const THRIFT_DOUBLE: U8 = 7u8
+pub const THRIFT_BINARY: U8 = 8u8
+pub const THRIFT_LIST: U8 = 9u8
+pub const THRIFT_SET: U8 = 10u8
+pub const THRIFT_MAP: U8 = 11u8
+pub const THRIFT_STRUCT: U8 = 12u8
+
+/// Encodes a signed 32-bit integer using ZigZag encoding.
+pub fun ZigZagEncode32(n: I32) -> U32 {
+	let u = n as U32
+	let sign = if n < 0 as I32 { 0xFFFFFFFFu32 } else { 0u32 }
+	u << 1u32 ^ sign
+}
+
+/// Decodes a ZigZag-encoded 32-bit unsigned integer back to signed `I32`.
+pub fun ZigZagDecode32(u: U32) -> I32 {
+	if u & 1u32 == 0u32 {
+		(u >> 1u32) as I32
+	} else {
+		(u >> 1u32 ^ 0xFFFFFFFFu32) as I32
+	}
+}
+
+/// Encodes a signed 64-bit integer using ZigZag encoding.
+pub fun ZigZagEncode64(n: I64) -> U64 {
+	let u = n as U64
+	let sign = if n < 0 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+	u << 1u64 ^ sign
+}
+
+/// Decodes a ZigZag-encoded 64-bit unsigned integer back to signed `I64`.
+pub fun ZigZagDecode64(u: U64) -> I64 {
+	if u & 1u64 == 0u64 {
+		(u >> 1u64) as I64
+	} else {
+		(u >> 1u64 ^ 0xFFFFFFFFFFFFFFFFu64) as I64
+	}
+}
+
+/// Appends an unsigned LEB128 varint (up to 32 bits) to `buf`.
+pub fun AppendVarint32(buf: List[U8], val: U32) {
+	var v = val
+	for v >= 0x80u32 {
+		buf.Push((v & 0x7Fu32 | 0x80u32) as U8)
+		v = v >> 7u32
+	}
+	buf.Push((v & 0x7Fu32) as U8)
+}
+
+/// Appends an unsigned LEB128 varint (up to 64 bits) to `buf`.
+pub fun AppendVarint64(buf: List[U8], val: U64) {
+	var v = val
+	for v >= 0x80u64 {
+		buf.Push((v & 0x7Fu64 | 0x80u64) as U8)
+		v = v >> 7u64
+	}
+	buf.Push((v & 0x7Fu64) as U8)
+}
+
+/// Decoded Thrift Compact struct field header.
+pub struct ThriftFieldHeader {
+	pub stop: Bool
+	pub fieldId: I16
+	pub fieldType: U8
+}
+
+/// Decoded Thrift Compact list/set header.
+pub struct ThriftListHeader {
+	pub elemType: U8
+	pub size: I64
+}
+
+/// Decoded Thrift Compact map header.
+pub struct ThriftMapHeader {
+	pub keyType: U8
+	pub valType: U8
+	pub size: I64
+}
+
+/// Streaming Apache Thrift Compact Protocol encoder.
+pub struct ThriftWriter {
+	buf: List[U8]
+	lastFieldStack: List[I16]
+	lastFieldId: I16
+}
+
+def ThriftWriter {
+	pub fun New() -> ThriftWriter {
+		ThriftWriter{ buf: []; lastFieldStack: []; lastFieldId: 0 as I16 }
+	}
+
+	pub fun Bytes(self) -> List[U8] {
+		CloneBytes(self.buf)
+	}
+
+	pub fun Len(self) -> I64 {
+		self.buf.Len()
+	}
+
+	pub fun BeginStruct(var self) {
+		self.lastFieldStack.Push(self.lastFieldId)
+		self.lastFieldId = 0 as I16
+	}
+
+	pub fun EndStruct(var self) {
+		self.buf.Push(THRIFT_STOP)
+		if self.lastFieldStack.Len() > 0 {
+			self.lastFieldId = self.lastFieldStack.Pop()
+		} else {
+			self.lastFieldId = 0 as I16
+		}
+	}
+
+	pub fun WriteFieldHeader(var self, fieldId: I16, fieldType: U8) {
+		let delta = fieldId as I32 - self.lastFieldId as I32
+		if delta > 0 as I32 && delta <= 15 as I32 {
+			self.buf.Push(delta as U8 << 4u8 | fieldType & 0x0Fu8)
+		} else {
+			self.buf.Push(fieldType & 0x0Fu8)
+			AppendVarint32(self.buf, ZigZagEncode32(fieldId as I32))
+		}
+		self.lastFieldId = fieldId
+	}
+
+	pub fun WriteBoolField(var self, fieldId: I16, val: Bool) {
+		let ft = if val { THRIFT_BOOL_TRUE } else { THRIFT_BOOL_FALSE }
+		self.WriteFieldHeader(fieldId, ft)
+	}
+
+	pub fun WriteByteField(var self, fieldId: I16, val: I8) {
+		self.WriteFieldHeader(fieldId, THRIFT_BYTE)
+		self.buf.Push(val as U8)
+	}
+
+	pub fun WriteI16Field(var self, fieldId: I16, val: I16) {
+		self.WriteFieldHeader(fieldId, THRIFT_I16)
+		self.WriteI16(val)
+	}
+
+	pub fun WriteI32Field(var self, fieldId: I16, val: I32) {
+		self.WriteFieldHeader(fieldId, THRIFT_I32)
+		self.WriteI32(val)
+	}
+
+	pub fun WriteI64Field(var self, fieldId: I16, val: I64) {
+		self.WriteFieldHeader(fieldId, THRIFT_I64)
+		self.WriteI64(val)
+	}
+
+	pub fun WriteDoubleField(var self, fieldId: I16, val: F64) {
+		self.WriteFieldHeader(fieldId, THRIFT_DOUBLE)
+		self.WriteDouble(val)
+	}
+
+	pub fun WriteBinaryField(var self, fieldId: I16, data: List[U8]) {
+		self.WriteFieldHeader(fieldId, THRIFT_BINARY)
+		self.WriteBinary(data)
+	}
+
+	pub fun WriteStringField(var self, fieldId: I16, s: String) {
+		self.WriteFieldHeader(fieldId, THRIFT_BINARY)
+		self.WriteString(s)
+	}
+
+	pub fun WriteStructField(var self, fieldId: I16) {
+		self.WriteFieldHeader(fieldId, THRIFT_STRUCT)
+		self.BeginStruct()
+	}
+
+	pub fun WriteListField(var self, fieldId: I16, elemType: U8, size: I64) {
+		self.WriteFieldHeader(fieldId, THRIFT_LIST)
+		self.WriteListHeader(elemType, size)
+	}
+
+	pub fun WriteListHeader(var self, elemType: U8, size: I64) {
+		if size < 15 {
+			self.buf.Push(size as U8 << 4u8 | elemType & 0x0Fu8)
+		} else {
+			self.buf.Push(0xF0u8 | elemType & 0x0Fu8)
+			AppendVarint32(self.buf, size as U32)
+		}
+	}
+
+	pub fun WriteBoolElem(var self, val: Bool) {
+		self.buf.Push(if val { 1u8 } else { 0u8 })
+	}
+
+	pub fun WriteByte(var self, val: I8) {
+		self.buf.Push(val as U8)
+	}
+
+	pub fun WriteI16(var self, val: I16) {
+		AppendVarint32(self.buf, ZigZagEncode32(val as I32))
+	}
+
+	pub fun WriteI32(var self, val: I32) {
+		AppendVarint32(self.buf, ZigZagEncode32(val))
+	}
+
+	pub fun WriteI64(var self, val: I64) {
+		AppendVarint64(self.buf, ZigZagEncode64(val))
+	}
+
+	/// Writes an IEEE-754 double in 8-byte little-endian order per Thrift Compact Protocol.
+
+	pub fun WriteDouble(var self, val: F64) {
+		let bits = F64ToBits(val)
+		self.buf.Push((bits & 0xFFu64) as U8)
+		self.buf.Push((bits >> 8u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 16u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 24u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 32u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 40u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 48u64 & 0xFFu64) as U8)
+		self.buf.Push((bits >> 56u64 & 0xFFu64) as U8)
+	}
+
+	pub fun WriteBinary(var self, data: List[U8]) {
+		AppendVarint32(self.buf, data.Len() as U32)
+		for b in data {
+			self.buf.Push(b)
+		}
+	}
+
+	pub fun WriteString(var self, s: String) {
+		AppendVarint32(self.buf, s.Len() as U32)
+		var i: I64 = 0
+		for i < s.Len() {
+			self.buf.Push(s.ByteAt(i))
+			i += 1
+		}
+	}
+}
+
+/// Streaming Apache Thrift Compact Protocol decoder.
+pub struct ThriftReader {
+	data: List[U8]
+	pos: I64
+	lastFieldStack: List[I16]
+	lastFieldId: I16
+}
+
+def ThriftReader {
+	pub fun New(data: List[U8]) -> ThriftReader {
+		ThriftReader{
+			data: data
+			pos: 0
+			lastFieldStack: []
+			lastFieldId: 0 as I16
+		}
+	}
+
+	pub fun NewAt(data: List[U8], offset: I64) -> ThriftReader {
+		ThriftReader{
+			data: data
+			pos: offset
+			lastFieldStack: []
+			lastFieldId: 0 as I16
+		}
+	}
+
+	pub fun Pos(self) -> I64 {
+		self.pos
+	}
+
+	pub fun Remaining(self) -> I64 {
+		self.data.Len() - self.pos
+	}
+
+	pub fun ReadByteRaw(var self) -> U8 ! DataFrameError {
+		if self.pos >= self.data.Len() {
+			return .Err(DataFrameError.ThriftError("unexpected EOF in Thrift stream"))
+		}
+		let b = self.data[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	pub fun ReadVarint32(var self) -> U32 ! DataFrameError {
+		var result: U32 = 0u32
+		var shift: U32 = 0u32
+		for {
+			if shift >= 35u32 {
+				return .Err(DataFrameError.ThriftError("varint32 overflow"))
+			}
+			let b = try self.ReadByteRaw()
+			result = result | (b & 0x7Fu8) as U32 << shift
+			if b & 0x80u8 == 0u8 { return .Ok(result) }
+			shift += 7u32
+		}
+		.Err(DataFrameError.ThriftError("varint32 decode failed"))
+	}
+
+	pub fun ReadVarint64(var self) -> U64 ! DataFrameError {
+		var result: U64 = 0u64
+		var shift: U64 = 0u64
+		for {
+			if shift >= 70u64 {
+				return .Err(DataFrameError.ThriftError("varint64 overflow"))
+			}
+			let b = try self.ReadByteRaw()
+			result = result | (b & 0x7Fu8) as U64 << shift
+			if b & 0x80u8 == 0u8 { return .Ok(result) }
+			shift += 7u64
+		}
+		.Err(DataFrameError.ThriftError("varint64 decode failed"))
+	}
+
+	pub fun BeginStruct(var self) {
+		self.lastFieldStack.Push(self.lastFieldId)
+		self.lastFieldId = 0 as I16
+	}
+
+	pub fun EndStruct(var self) {
+		if self.lastFieldStack.Len() > 0 {
+			self.lastFieldId = self.lastFieldStack.Pop()
+		} else {
+			self.lastFieldId = 0 as I16
+		}
+	}
+
+	pub fun ReadFieldHeader(var self) -> ThriftFieldHeader ! DataFrameError {
+		let b = try self.ReadByteRaw()
+		if b == THRIFT_STOP {
+			return .Ok(ThriftFieldHeader{ stop: true; fieldId: 0 as I16; fieldType: THRIFT_STOP })
+		}
+		let fieldType = b & 0x0Fu8
+		let delta = (b >> 4u8 & 0x0Fu8) as I16
+		var fieldId: I16 = 0 as I16
+		if delta == 0 as I16 {
+			let zz = try self.ReadVarint32()
+			fieldId = ZigZagDecode32(zz) as I16
+		} else {
+			fieldId = (self.lastFieldId as I32 + delta as I32) as I16
+		}
+		self.lastFieldId = fieldId
+		.Ok(ThriftFieldHeader{ stop: false; fieldId: fieldId; fieldType: fieldType })
+	}
+
+	pub fun ReadBoolElem(var self) -> Bool ! DataFrameError {
+		let b = try self.ReadByteRaw()
+		.Ok(b == 1u8)
+	}
+
+	pub fun ReadI8(var self) -> I8 ! DataFrameError {
+		let b = try self.ReadByteRaw()
+		.Ok(b as I8)
+	}
+
+	pub fun ReadI16(var self) -> I16 ! DataFrameError {
+		let zz = try self.ReadVarint32()
+		.Ok(ZigZagDecode32(zz) as I16)
+	}
+
+	pub fun ReadI32(var self) -> I32 ! DataFrameError {
+		let zz = try self.ReadVarint32()
+		.Ok(ZigZagDecode32(zz))
+	}
+
+	pub fun ReadI64(var self) -> I64 ! DataFrameError {
+		let zz = try self.ReadVarint64()
+		.Ok(ZigZagDecode64(zz))
+	}
+
+	pub fun ReadDouble(var self) -> F64 ! DataFrameError {
+		if self.pos + 8 > self.data.Len() {
+			return .Err(DataFrameError.ThriftError("unexpected EOF reading double"))
+		}
+		let b0 = self.data[self.pos] as U64
+		let b1 = self.data[self.pos + 1] as U64
+		let b2 = self.data[self.pos + 2] as U64
+		let b3 = self.data[self.pos + 3] as U64
+		let b4 = self.data[self.pos + 4] as U64
+		let b5 = self.data[self.pos + 5] as U64
+		let b6 = self.data[self.pos + 6] as U64
+		let b7 = self.data[self.pos + 7] as U64
+		self.pos += 8
+		let bits = b0 | b1 << 8u64 | b2 << 16u64 | b3 << 24u64 | b4 << 32u64 | b5 << 40u64 | b6 << 48u64 | b7 << 56u64
+		.Ok(F64FromBits(bits))
+	}
+
+	pub fun ReadBinary(var self) -> List[U8] ! DataFrameError {
+		let ulen = try self.ReadVarint32()
+		let len = ulen as I64
+		if len < 0 || self.pos + len > self.data.Len() {
+			return .Err(DataFrameError.ThriftError("binary field exceeds buffer bounds"))
+		}
+		let out: List[U8] = []
+		var i: I64 = 0
+		for i < len {
+			out.Push(self.data[self.pos + i])
+			i += 1
+		}
+		self.pos += len
+		.Ok(out)
+	}
+
+	pub fun ReadString(var self) -> String ! DataFrameError {
+		let ulen = try self.ReadVarint32()
+		let len = ulen as I64
+		if len < 0 || self.pos + len > self.data.Len() {
+			return .Err(DataFrameError.ThriftError("string field exceeds buffer bounds"))
+		}
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < len {
+			sb.AppendByte(self.data[self.pos + i])
+			i += 1
+		}
+		self.pos += len
+		.Ok(sb.Build())
+	}
+
+	pub fun ReadListHeader(var self) -> ThriftListHeader ! DataFrameError {
+		let b = try self.ReadByteRaw()
+		let elemType = b & 0x0Fu8
+		let hi = b >> 4u8 & 0x0Fu8
+		var size: I64 = hi as I64
+		if hi == 15u8 {
+			let big = try self.ReadVarint32()
+			size = big as I64
+		}
+		.Ok(ThriftListHeader{ elemType: elemType; size: size })
+	}
+
+	pub fun ReadMapHeader(var self) -> ThriftMapHeader ! DataFrameError {
+		let size = try self.ReadVarint32() as I64
+		if size == 0 {
+			return .Ok(ThriftMapHeader{ keyType: 0u8; valType: 0u8; size: 0 })
+		}
+		let kv = try self.ReadByteRaw()
+		.Ok(ThriftMapHeader{ keyType: kv >> 4u8 & 0x0Fu8; valType: kv & 0x0Fu8; size: size })
+	}
+
+	/// Recursively skips a field value of `fieldType` (for forward-compatible Thrift struct decoding).
+
+	pub fun Skip(var self, fieldType: U8) -> Unit ! DataFrameError {
+		self.SkipDepth(fieldType, 0)
+	}
+
+	fun SkipDepth(var self, fieldType: U8, depth: I64) -> Unit ! DataFrameError {
+		if depth > 64 {
+			return .Err(DataFrameError.ThriftError("maximum Thrift nesting depth exceeded"))
+		}
+		if fieldType == THRIFT_BOOL_TRUE || fieldType == THRIFT_BOOL_FALSE {
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_BYTE {
+			_ = try self.ReadByteRaw()
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_I16 || fieldType == THRIFT_I32 {
+			_ = try self.ReadVarint32()
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_I64 {
+			_ = try self.ReadVarint64()
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_DOUBLE {
+			_ = try self.ReadDouble()
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_BINARY {
+			let len = try self.ReadVarint32() as I64
+			if len < 0 || self.pos + len > self.data.Len() {
+				return .Err(DataFrameError.ThriftError("truncated binary while skipping"))
+			}
+			self.pos += len
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_LIST || fieldType == THRIFT_SET {
+			let hdr = try self.ReadListHeader()
+			var i: I64 = 0
+			for i < hdr.size {
+				if hdr.elemType == THRIFT_BOOL_TRUE || hdr.elemType == THRIFT_BOOL_FALSE {
+					_ = try self.ReadByteRaw()
+				} else {
+					try self.SkipDepth(hdr.elemType, depth + 1)
+				}
+				i += 1
+			}
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_MAP {
+			let hdr = try self.ReadMapHeader()
+			var i: I64 = 0
+			for i < hdr.size {
+				if hdr.keyType == THRIFT_BOOL_TRUE || hdr.keyType == THRIFT_BOOL_FALSE {
+					_ = try self.ReadByteRaw()
+				} else {
+					try self.SkipDepth(hdr.keyType, depth + 1)
+				}
+				if hdr.valType == THRIFT_BOOL_TRUE || hdr.valType == THRIFT_BOOL_FALSE {
+					_ = try self.ReadByteRaw()
+				} else {
+					try self.SkipDepth(hdr.valType, depth + 1)
+				}
+				i += 1
+			}
+			return .Ok(.())
+		}
+		if fieldType == THRIFT_STRUCT {
+			self.BeginStruct()
+			for {
+				let fh = try self.ReadFieldHeader()
+				if fh.stop { break }
+				try self.SkipDepth(fh.fieldType, depth + 1)
+			}
+			self.EndStruct()
+			return .Ok(.())
+		}
+		.Err(DataFrameError.ThriftError("unknown Thrift Compact field type"))
+	}
+}

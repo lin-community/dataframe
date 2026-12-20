@@ -1,0 +1,91 @@
+//! Structured error types for `dataframe` operations, CSV/NDJSON parsing, Thrift, and Parquet codecs.
+
+/// Classification of errors returned by `dataframe` APIs.
+pub enum DataFrameErrorKind {
+	ColumnNotFound
+	DuplicateColumn
+	LengthMismatch
+	TypeMismatch
+	InvalidArgument
+	IndexOutOfBounds
+	ParseError
+	ThriftError
+	SnappyError
+	ParquetError
+}
+
+def DataFrameErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.ColumnNotFound => "column not found"
+			.DuplicateColumn => "duplicate column"
+			.LengthMismatch => "length mismatch"
+			.TypeMismatch => "type mismatch"
+			.InvalidArgument => "invalid argument"
+			.IndexOutOfBounds => "index out of bounds"
+			.ParseError => "parse error"
+			.ThriftError => "thrift error"
+			.SnappyError => "snappy error"
+			.ParquetError => "parquet error"
+		}
+	}
+}
+
+/// Structured error value returned across `dataframe`.
+pub struct DataFrameError {
+	pub kind: DataFrameErrorKind
+	pub message: String
+}
+
+def DataFrameError {
+	pub fun New(kind: DataFrameErrorKind, message: String) -> DataFrameError {
+		DataFrameError{ kind: kind; message: message }
+	}
+
+	pub fun ColumnNotFound(name: String) -> DataFrameError {
+		DataFrameError{ kind: .ColumnNotFound; message: "column not found: " + name }
+	}
+
+	pub fun DuplicateColumn(name: String) -> DataFrameError {
+		DataFrameError{ kind: .DuplicateColumn; message: "duplicate column: " + name }
+	}
+
+	pub fun LengthMismatch(message: String) -> DataFrameError {
+		DataFrameError{ kind: .LengthMismatch; message: message }
+	}
+
+	pub fun TypeMismatch(message: String) -> DataFrameError {
+		DataFrameError{ kind: .TypeMismatch; message: message }
+	}
+
+	pub fun InvalidArgument(message: String) -> DataFrameError {
+		DataFrameError{ kind: .InvalidArgument; message: message }
+	}
+
+	pub fun IndexOutOfBounds(message: String) -> DataFrameError {
+		DataFrameError{ kind: .IndexOutOfBounds; message: message }
+	}
+
+	pub fun ParseError(message: String) -> DataFrameError {
+		DataFrameError{ kind: .ParseError; message: message }
+	}
+
+	pub fun ThriftError(message: String) -> DataFrameError {
+		DataFrameError{ kind: .ThriftError; message: message }
+	}
+
+	pub fun SnappyError(message: String) -> DataFrameError {
+		DataFrameError{ kind: .SnappyError; message: message }
+	}
+
+	pub fun ParquetError(message: String) -> DataFrameError {
+		DataFrameError{ kind: .ParquetError; message: message }
+	}
+}
+
+def DataFrameError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}

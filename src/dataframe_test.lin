@@ -1,0 +1,1115 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun NearEq(a: F64, b: F64, eps: F64) -> Bool {
+	math.Abs(a - b) <= eps
+}
+
+@Test
+fun TestSeriesNullableTypesAndStats(t: ^testing.Test) {
+	let sInt = Series.FromOptInt64("id", [.Some(10), .None, .Some(20), .Some(30)])
+	t.Equal(sInt.Len(), 4)
+	t.Equal(sInt.NullCount(), 1)
+	t.Equal(sInt.ValidCount(), 3)
+	t.Assert(!sInt.IsNull(0))
+	t.Assert(sInt.IsNull(1))
+	t.Assert(sInt.GetInt64(2) == .Some(20))
+	t.Assert(sInt.GetInt64(1) == .None)
+	match sInt.Sum() {
+		.Some(v) => t.Assert(NearEq(v, 60.0, 1e-9))
+		.None => t.Assert(false)
+	}
+	match sInt.Mean() {
+		.Some(v) => t.Assert(NearEq(v, 20.0, 1e-9))
+		.None => t.Assert(false)
+	}
+	match sInt.Min() {
+		.Some(v) => t.Assert(NearEq(v, 10.0, 1e-9))
+		.None => t.Assert(false)
+	}
+	match sInt.Max() {
+		.Some(v) => t.Assert(NearEq(v, 30.0, 1e-9))
+		.None => t.Assert(false)
+	}
+	match sInt.Std() {
+		.Some(v) => t.Assert(NearEq(v, 10.0, 1e-9))
+		.None => t.Assert(false)
+	}
+
+	let sFlt = Series.FromOptFloat64("score", [.Some(1.5), .Some(2.5), .None])
+	t.Equal(sFlt.NullCount(), 1)
+	match sFlt.Mean() {
+		.Some(v) => t.Assert(NearEq(v, 2.0, 1e-9))
+		.None => t.Assert(false)
+	}
+
+	let sBool = Series.FromOptBool("active", [.Some(true), .None, .Some(false)])
+	t.Assert(sBool.GetBool(0) == .Some(true))
+	t.Assert(sBool.GetBool(1) == .None)
+	t.Assert(sBool.GetBool(2) == .Some(false))
+
+	let sUtf8 = Series.FromOptUtf8("name", [.Some("alice"), .None, .Some("bob")])
+	t.Equal(sUtf8.FormatValue(0), "alice")
+	t.Equal(sUtf8.FormatValue(1), "null")
+
+	let b0: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	let sBin = Series.FromOptBinary("blob", [.Some(b0), .None])
+	t.Equal(sBin.FormatValue(0), "0xdeadbeef")
+	t.Equal(sBin.FormatValue(1), "null")
+	match sBin.GetBinary(0) {
+		.Some(got) => t.Assert(BytesEqual(got, b0))
+		.None => t.Assert(false)
+	}
+
+	// Explicit validity mismatch error
+	let badSeries = Series.FromInt64WithValidity("bad", [1, 2], [true])
+	match badSeries {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "length mismatch")
+	}
+}
+
+@Test
+fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
+	let df = match DataFrame.New([Series.FromUtf8("name", ["alice", "bob", "charlie", "diana", "eve"]), Series.FromOptInt64("age", [.Some(30), .None, .Some(25), .Some(40), .Some(25)]), Series.FromOptFloat64("score", [.Some(88.5), .Some(92.0), .None, .Some(75.0), .Some(95.5)]), Series.FromBool("active", [true, false, true, true, false])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(df.NumRows(), 5)
+	t.Equal(df.NumCols(), 4)
+
+	// Select, Drop, Rename, WithColumn
+	let sel = match df.Select(["name", "age"]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(sel.NumCols(), 2)
+	t.Equal(sel.ColumnNames()[0], "name")
+	t.Equal(sel.ColumnNames()[1], "age")
+
+	let dropped = match df.Drop(["active"]) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(dropped.NumCols(), 3)
+	t.Assert(!dropped.HasColumn("active"))
+
+	let renamed = match sel.Rename("age", "years") {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Assert(renamed.HasColumn("years"))
+	t.Assert(!renamed.HasColumn("age"))
+
+	let withCol = match renamed.WithColumn(Series.FromInt64("rank", [1, 2, 3, 4, 5])) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(withCol.NumCols(), 3)
+
+	// Head, Tail, Slice
+	t.Equal(df.Head(2).NumRows(), 2)
+	t.Equal(df.Tail(2).NumRows(), 2)
+	let sl = df.Slice(1, 3)
+	t.Equal(sl.NumRows(), 3)
+	match sl.Column("name") {
+		.Ok(c) => t.Equal(c.FormatValue(0), "bob")
+		.Err(_) => t.Assert(false)
+	}
+
+	// Filter with predicate closure
+	let activeAdults = df.Filter((frame: DataFrame, row: I64) => {
+		let act = match frame.Column("active") {
+			.Ok(c) => match c.GetBool(row) {
+				.Some(v) => v
+				.None => false
+			}
+			.Err(_) => false
+		}
+		let ageOk = match frame.Column("age") {
+			.Ok(c) => match c.GetInt64(row) {
+				.Some(a) => a >= 30
+				.None => false
+			}
+			.Err(_) => false
+		}
+		act && ageOk
+	})
+	t.Equal(activeAdults.NumRows(), 2)
+	match activeAdults.Column("name") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "alice")
+			t.Equal(c.FormatValue(1), "diana")
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// SortBy ascending (nulls strictly last, stable on ties: charlie before eve)
+	let sortedAsc = match df.SortBy("age", true) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match sortedAsc.Column("name") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "charlie")
+			t.Equal(c.FormatValue(1), "eve")
+			t.Equal(c.FormatValue(2), "alice")
+			t.Equal(c.FormatValue(3), "diana")
+			t.Equal(c.FormatValue(4), "bob")
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// SortBy descending (nulls still strictly last!)
+	let sortedDesc = match df.SortBy("age", false) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match sortedDesc.Column("name") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "diana")
+			t.Equal(c.FormatValue(1), "alice")
+			t.Equal(c.FormatValue(2), "charlie")
+			t.Equal(c.FormatValue(3), "eve")
+			t.Equal(c.FormatValue(4), "bob")
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Describe summary stats
+	let desc = df.Describe()
+	t.Equal(desc.NumRows(), 6)
+	t.Equal(desc.NumCols(), 3)
+	match desc.Column("age") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 4.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(NearEq(v, 1.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(2) {
+				.Some(v) => t.Assert(NearEq(v, 30.0, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Pretty ASCII table output
+	let tbl = df.ToTableString()
+	t.Assert(tbl.Contains("+---"))
+	t.Assert(tbl.Contains("alice"))
+	t.Assert(tbl.Contains("null"))
+	t.Assert(tbl.Contains("utf8"))
+}
+
+@Test
+fun TestGroupByAggAndJoins(t: ^testing.Test) {
+	let sales = match DataFrame.New([Series.FromUtf8("dept", ["eng", "sales", "eng", "sales", "eng"]), Series.FromOptFloat64("amount", [.Some(100.0), .Some(50.0), .Some(200.0), .None, .Some(150.0)])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let gb = match sales.GroupBy(["dept"]) {
+
+		.Ok(g) => g
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let agg = match gb.Agg([AggSpec.Count("amount", "n"), AggSpec.Sum("amount", "total"), AggSpec.Mean("amount", "avg"), AggSpec.Min("amount", "lo"), AggSpec.Max("amount", "hi")]) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(agg.NumRows(), 2)
+	match agg.Column("dept") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "eng")
+			t.Equal(c.FormatValue(1), "sales")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("n") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(3))
+			t.Assert(c.GetInt64(1) == .Some(1))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("total") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 450.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(NearEq(v, 50.0, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("avg") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 150.0, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("lo") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 100.0, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("hi") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 200.0, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// InnerJoin & LeftJoin with null keys and duplicate right names
+	let left = match DataFrame.New([Series.FromOptInt64("id", [.Some(1), .Some(2), .Some(3), .None]), Series.FromUtf8("name", ["a", "b", "c", "nullkey"])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let right = match DataFrame.New([Series.FromOptInt64("id", [.Some(2), .Some(3), .Some(4), .None]), Series.FromUtf8("name", ["rb", "rc", "rd", "rnull"]), Series.FromInt64("score", [20, 30, 40, 99])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let inner = match left.InnerJoin(right, "id") {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(inner.NumRows(), 2)
+	t.Assert(inner.HasColumn("name_right"))
+	match inner.Column("score") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(20))
+			t.Assert(c.GetInt64(1) == .Some(30))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	let leftJoined = match left.LeftJoin(right, "id") {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(leftJoined.NumRows(), 4)
+	match leftJoined.Column("score") {
+		.Ok(c) => {
+			t.Assert(c.IsNull(0))
+			t.Assert(c.GetInt64(1) == .Some(20))
+			t.Assert(c.GetInt64(2) == .Some(30))
+			t.Assert(c.IsNull(3))
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestCsvAndNdjsonRoundTrip(t: ^testing.Test) {
+	let csvText = "id,name,ratio,flag\n1,\"Smith, Alice\",1.25,true\n2,\"Bob \"\"B\"\"\",,false\n,Charlie,-3.5,true\n"
+	let df = match DataFrame.FromCsv(csvText) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df.NumRows(), 3)
+	t.Equal(df.NumCols(), 4)
+	match df.Column("id") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "i64")
+			t.Assert(c.GetInt64(0) == .Some(1))
+			t.Assert(c.IsNull(2))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("name") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "utf8")
+			t.Equal(c.FormatValue(0), "Smith, Alice")
+			t.Equal(c.FormatValue(1), "Bob \"B\"")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("ratio") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "f64")
+			t.Assert(c.IsNull(1))
+			match c.GetFloat64(2) {
+				.Some(v) => t.Assert(NearEq(v, -3.5, 1e-9))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("flag") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "bool")
+			t.Assert(c.GetBool(0) == .Some(true))
+			t.Assert(c.GetBool(1) == .Some(false))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// CSV round-trip
+	let outCsv = df.ToCsv()
+	let df2 = match DataFrame.FromCsv(outCsv) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df2.NumRows(), 3)
+	match df2.Column("name") {
+		.Ok(c) => t.Equal(c.FormatValue(1), "Bob \"B\"")
+		.Err(_) => t.Assert(false)
+	}
+
+	// NDJSON round-trip (including int+float promotion and missing keys)
+	let ndjson = "{\"id\":1,\"score\":10,\"tag\":\"hi\\nworld\",\"ok\":true}\n{\"id\":2,\"score\":2.5,\"ok\":false}\n{\"id\":null,\"score\":null,\"tag\":\"end\"}\n"
+	let jdf = match DataFrame.FromJsonLines(ndjson) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(jdf.NumRows(), 3)
+	match jdf.Column("score") {
+		.Ok(c) => {
+			t.Equal(c.dtype.ToString(), "f64")
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 10.0, 1e-9))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(NearEq(v, 2.5, 1e-9))
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(2))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match jdf.Column("tag") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "hi\nworld")
+			t.Assert(c.IsNull(1))
+			t.Equal(c.FormatValue(2), "end")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let jOut = jdf.ToJsonLines()
+	let jdf2 = match DataFrame.FromJsonLines(jOut) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(jdf2.NumRows(), 3)
+	match jdf2.Column("tag") {
+		.Ok(c) => t.Equal(c.FormatValue(0), "hi\nworld")
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestThriftCompactProtocolVectors(t: ^testing.Test) {
+	// ZigZag 32 & 64 test vectors
+	t.Assert(ZigZagEncode32(0 as I32) == 0u32)
+	t.Assert(ZigZagEncode32(-1 as I32) == 1u32)
+	t.Assert(ZigZagEncode32(1 as I32) == 2u32)
+	t.Assert(ZigZagEncode32(-2 as I32) == 3u32)
+	t.Assert(ZigZagEncode32(2147483647 as I32) == 4294967294u32)
+	t.Assert(ZigZagEncode32(-2147483648 as I32) == 4294967295u32)
+
+	t.Assert(ZigZagDecode32(0u32) == 0 as I32)
+	t.Assert(ZigZagDecode32(1u32) == -1 as I32)
+	t.Assert(ZigZagDecode32(2u32) == 1 as I32)
+	t.Assert(ZigZagDecode32(4294967295u32) == -2147483648 as I32)
+
+	t.Assert(ZigZagEncode64(0) == 0u64)
+	t.Assert(ZigZagEncode64(-1) == 1u64)
+	t.Assert(ZigZagEncode64(1) == 2u64)
+	t.Assert(ZigZagDecode64(ZigZagEncode64(-9223372036854775807 - 1)) == -9223372036854775807 - 1)
+	t.Assert(ZigZagDecode64(ZigZagEncode64(9223372036854775807)) == 9223372036854775807)
+
+	// Encode struct with delta <= 15, delta > 15, nested struct, large list (>= 15), double, bool, string
+	var w = ThriftWriter.New()
+	w.BeginStruct()
+	w.WriteBoolField(1 as I16, true)
+	w.WriteBoolField(2 as I16, false)
+	w.WriteI32Field(3 as I16, -42 as I32)
+	w.WriteI64Field(25 as I16, 1234567890123)
+	w.WriteDoubleField(26 as I16, 3.141592653589793)
+	w.WriteStringField(27 as I16, "parquet")
+	w.WriteStructField(28 as I16)
+	w.WriteI32Field(1 as I16, 99 as I32)
+	w.EndStruct()
+	w.WriteListField(29 as I16, THRIFT_I32, 16)
+	var li: I64 = 0
+	for li < 16 {
+		w.WriteI32((li * 3 - 10) as I32)
+		li += 1
+	}
+	w.EndStruct()
+
+	let bytes = w.Bytes()
+	var r = ThriftReader.New(bytes)
+	r.BeginStruct()
+
+	var gotB1 = false
+	var gotB2 = true
+	var gotI32: I32 = 0 as I32
+	var gotI64: I64 = 0
+	var gotDbl: F64 = 0.0
+	var gotStr = ""
+	var gotNested: I32 = 0 as I32
+	let gotList: List[I32] = []
+
+	for {
+		let fh = match r.ReadFieldHeader() {
+			.Ok(h) => h
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 {
+			gotB1 = fh.fieldType == THRIFT_BOOL_TRUE
+		} else if fh.fieldId == 2 as I16 {
+			gotB2 = fh.fieldType == THRIFT_BOOL_TRUE
+		} else if fh.fieldId == 3 as I16 {
+			gotI32 = match r.ReadI32() {
+				.Ok(v) => v
+				.Err(_) => 0 as I32
+			}
+		} else if fh.fieldId == 25 as I16 {
+			gotI64 = match r.ReadI64() {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+		} else if fh.fieldId == 26 as I16 {
+			gotDbl = match r.ReadDouble() {
+				.Ok(v) => v
+				.Err(_) => 0.0
+			}
+		} else if fh.fieldId == 27 as I16 {
+			gotStr = match r.ReadString() {
+				.Ok(v) => v
+				.Err(_) => ""
+			}
+		} else if fh.fieldId == 28 as I16 {
+			r.BeginStruct()
+			for {
+				let nfh = match r.ReadFieldHeader() {
+					.Ok(h) => h
+					.Err(_) => {
+						t.Assert(false)
+						return
+					}
+				}
+				if nfh.stop { break }
+				if nfh.fieldId == 1 as I16 {
+					gotNested = match r.ReadI32() {
+						.Ok(v) => v
+						.Err(_) => 0 as I32
+					}
+				} else {
+					_ = r.Skip(nfh.fieldType)
+				}
+			}
+			r.EndStruct()
+		} else if fh.fieldId == 29 as I16 {
+			let lh = match r.ReadListHeader() {
+				.Ok(h) => h
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			var k: I64 = 0
+			for k < lh.size {
+				match r.ReadI32() {
+					.Ok(v) => gotList.Push(v)
+					.Err(_) => t.Assert(false)
+				}
+				k += 1
+			}
+		} else {
+			_ = r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+
+	t.Assert(gotB1)
+	t.Assert(!gotB2)
+	t.Assert(gotI32 == -42 as I32)
+	t.Equal(gotI64, 1234567890123)
+	t.Assert(F64ToBits(gotDbl) == F64ToBits(3.141592653589793))
+	t.Equal(gotStr, "parquet")
+	t.Assert(gotNested == 99 as I32)
+	t.Equal(gotList.Len(), 16)
+	t.Assert(gotList[0] == -10 as I32)
+	t.Assert(gotList[15] == 35 as I32)
+
+	// Verify Skip works cleanly over the entire struct
+	var r2 = ThriftReader.New(bytes)
+	match r2.Skip(THRIFT_STRUCT) {
+		.Ok(_) => t.Equal(r2.Remaining(), 0)
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestRleBitPackingHybridVectors(t: ^testing.Test) {
+	// 1-bit definition levels: mixed alternating + long RLE runs
+	let defs: List[U32] = [1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32]
+	let enc1 = EncodeRleHybrid(defs, 1)
+	let dec1 = match DecodeRleHybrid(enc1, 1, defs.Len()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(dec1.Len(), defs.Len())
+	var i: I64 = 0
+	for i < defs.Len() {
+		t.Assert(dec1[i] == defs[i])
+		i += 1
+	}
+
+	// 3-bit values across bit-packed + RLE boundaries
+	let vals3: List[U32] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 2u32, 6u32]
+	let enc3 = EncodeRleHybrid(vals3, 3)
+	let dec3 = match DecodeRleHybrid(enc3, 3, vals3.Len()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(dec3.Len(), vals3.Len())
+	i = 0
+	for i < vals3.Len() {
+		t.Assert(dec3[i] == vals3[i])
+		i += 1
+	}
+
+	// 10-bit multi-byte values
+	let vals10: List[U32] = [100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 513u32, 1023u32, 0u32, 42u32]
+	let enc10 = EncodeRleHybrid(vals10, 10)
+	let dec10 = match DecodeRleHybrid(enc10, 10, vals10.Len()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(dec10.Len(), vals10.Len())
+	i = 0
+	for i < vals10.Len() {
+		t.Assert(dec10[i] == vals10[i])
+		i += 1
+	}
+
+	// bitWidth = 0 returns zeros
+	let dec0 = match DecodeRleHybrid([], 0, 5) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(dec0.Len(), 5)
+	t.Assert(dec0[4] == 0u32)
+}
+
+@Test
+fun TestSnappyCodecVectors(t: ^testing.Test) {
+	// Empty
+	let emptyComp = SnappyCompress([])
+	t.Equal(emptyComp.Len(), 1)
+	t.Assert(emptyComp[0] == 0u8)
+	match SnappyDecompress(emptyComp) {
+		.Ok(d) => t.Equal(d.Len(), 0)
+		.Err(_) => t.Assert(false)
+	}
+
+	// Highly compressible repetitive data (exercises overlapping copies and long runs)
+	let rep: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		rep.Push(b'A')
+		rep.Push(b'B')
+		rep.Push(b'C')
+		rep.Push(b'D')
+		i += 1
+	}
+	let repComp = SnappyCompress(rep)
+	t.Assert(repComp.Len() < rep.Len() / 4)
+	match SnappyDecompress(repComp) {
+		.Ok(d) => t.Assert(BytesEqual(d, rep))
+		.Err(_) => t.Assert(false)
+	}
+
+	// Incompressible > 60-byte literal (exercises 1-byte extended literal length tag)
+	let lit: List[U8] = []
+	i = 0
+	for i < 140 {
+		lit.Push((i * 73 + 19 & 0xFF) as U8)
+		i += 1
+	}
+	let litComp = SnappyCompress(lit)
+	match SnappyDecompress(litComp) {
+		.Ok(d) => t.Assert(BytesEqual(d, lit))
+		.Err(_) => t.Assert(false)
+	}
+
+	// Corrupted Snappy stream rejected
+	let badSnappy: List[U8] = [10u8, 0x05u8, 0x00u8]
+	match SnappyDecompress(badSnappy) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "snappy error")
+	}
+}
+
+@Test
+fun TestParquetRoundTripAllTypesMultiRowGroupAndErrors(t: ^testing.Test) {
+	let b0: List[U8] = [0x01u8, 0x02u8, 0x03u8]
+	let b2: List[U8] = [0xFEu8, 0xFFu8]
+	let b4: List[U8] = []
+
+	let df = match DataFrame.New([Series.FromOptInt64("i64_col", [.Some(-9223372036854775807), .None, .Some(0), .Some(42), .Some(9876543210)]), Series.FromOptFloat64("f64_col", [.Some(3.141592653589793), .Some(-0.0), .None, .Some(1.5e-12), .Some(42.25)]), Series.FromOptBool("bool_col", [.Some(true), .Some(false), .None, .Some(true), .Some(false)]), Series.FromOptUtf8("utf8_col", [.Some("alpha"), .None, .Some("hello, parquet!"), .Some(""), .Some("omega")]), Series.FromOptBinary("bin_col", [.Some(b0), .None, .Some(b2), .None, .Some(b4)])]) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	// 1. Snappy compressed multi-row-group (rowGroupSize = 2 -> 3 row groups: 2 + 2 + 1)
+	let opts = ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 2 }
+	let pqBytes = match df.ToParquetWith(opts) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	// Verify PAR1 magic at start & end
+	t.Assert(pqBytes.Len() > 16)
+	t.Assert(pqBytes[0] == b'P' && pqBytes[1] == b'A' && pqBytes[2] == b'R' && pqBytes[3] == b'1')
+	let end = pqBytes.Len()
+	t.Assert(pqBytes[end - 4] == b'P' && pqBytes[end - 3] == b'A' && pqBytes[end - 2] == b'R' && pqBytes[end - 1] == b'1')
+
+	// Inspect metadata
+	let meta = match ReadParquetMetaData(pqBytes) {
+		.Ok(m) => m
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(meta.numRows, 5)
+	t.Equal(meta.rowGroups.Len(), 3)
+	t.Equal(meta.schema.Len(), 6)
+	t.Equal(meta.createdBy, "lin-dataframe 0.1.0")
+
+	// Read back and verify every single cell & null bitmap
+	let back = match DataFrame.FromParquet(pqBytes) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(back.NumRows(), 5)
+	t.Equal(back.NumCols(), 5)
+
+	match back.Column("i64_col") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(-9223372036854775807))
+			t.Assert(c.IsNull(1))
+			t.Assert(c.GetInt64(2) == .Some(0))
+			t.Assert(c.GetInt64(3) == .Some(42))
+			t.Assert(c.GetInt64(4) == .Some(9876543210))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("f64_col") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(F64ToBits(v) == F64ToBits(3.141592653589793))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(F64ToBits(v) == F64ToBits(-0.0))
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(2))
+			match c.GetFloat64(4) {
+				.Some(v) => t.Assert(F64ToBits(v) == F64ToBits(42.25))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("bool_col") {
+		.Ok(c) => {
+			t.Assert(c.GetBool(0) == .Some(true))
+			t.Assert(c.GetBool(1) == .Some(false))
+			t.Assert(c.IsNull(2))
+			t.Assert(c.GetBool(3) == .Some(true))
+			t.Assert(c.GetBool(4) == .Some(false))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("utf8_col") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "alpha")
+			t.Assert(c.IsNull(1))
+			t.Equal(c.FormatValue(2), "hello, parquet!")
+			t.Equal(c.FormatValue(3), "")
+			t.Equal(c.FormatValue(4), "omega")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("bin_col") {
+		.Ok(c) => {
+			match c.GetBinary(0) {
+				.Some(v) => t.Assert(BytesEqual(v, b0))
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(1))
+			match c.GetBinary(2) {
+				.Some(v) => t.Assert(BytesEqual(v, b2))
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(3))
+			match c.GetBinary(4) {
+				.Some(v) => t.Assert(BytesEqual(v, b4))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 2. Uncompressed round-trip
+	let uncompBytes = match df.ToParquetWith(ParquetWriteOptions.Uncompressed()) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let backUncomp = match DataFrame.FromParquet(uncompBytes) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(backUncomp.NumRows(), 5)
+	t.Equal(backUncomp.NumCols(), 5)
+
+	// 3. Corrupted magic / footer rejection
+	let badHead = CloneBytes(pqBytes)
+	badHead[0] = b'X'
+	match ReadParquet(badHead) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	let badTail = CloneBytes(pqBytes)
+	badTail[badTail.Len() - 1] = b'X'
+	match ReadParquet(badTail) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	let badFooterLen = CloneBytes(pqBytes)
+	badFooterLen[badFooterLen.Len() - 5] = 0x7Fu8
+	match ReadParquet(badFooterLen) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	let tooShort: List[U8] = [b'P', b'A', b'R', b'1']
+	match ReadParquet(tooShort) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+}
+
+@Test
+fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
+	// Synthesize a valid Parquet file with REQUIRED INT32 and REQUIRED FLOAT (32-bit) columns
+	let out: List[U8] = []
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+
+	// Column 0: REQUIRED INT32 values [-10, 0, 123456]
+	let col0Offset = out.Len()
+	let body0: List[U8] = []
+	// -10i32 = 0xFFFFFFF6
+	let v0 = -10 as I32 as U32
+	body0.Push((v0 & 0xFFu32) as U8)
+	body0.Push((v0 >> 8u32 & 0xFFu32) as U8)
+	body0.Push((v0 >> 16u32 & 0xFFu32) as U8)
+	body0.Push((v0 >> 24u32 & 0xFFu32) as U8)
+	// 0i32
+	body0.Push(0u8)
+	body0.Push(0u8)
+	body0.Push(0u8)
+	body0.Push(0u8)
+	// 123456i32
+	let v2 = 123456 as I32 as U32
+	body0.Push((v2 & 0xFFu32) as U8)
+	body0.Push((v2 >> 8u32 & 0xFFu32) as U8)
+	body0.Push((v2 >> 16u32 & 0xFFu32) as U8)
+	body0.Push((v2 >> 24u32 & 0xFFu32) as U8)
+
+	var pw0 = ThriftWriter.New()
+	pw0.BeginStruct()
+	pw0.WriteI32Field(1 as I16, PQ_PAGE_DATA)
+	pw0.WriteI32Field(2 as I16, body0.Len() as I32)
+	pw0.WriteI32Field(3 as I16, body0.Len() as I32)
+	pw0.WriteStructField(5 as I16)
+	pw0.WriteI32Field(1 as I16, 3 as I32)
+	pw0.WriteI32Field(2 as I16, PQ_ENC_PLAIN)
+	pw0.WriteI32Field(3 as I16, PQ_ENC_RLE)
+	pw0.WriteI32Field(4 as I16, PQ_ENC_RLE)
+	pw0.EndStruct()
+	pw0.EndStruct()
+	let ph0 = pw0.Bytes()
+	for b in ph0 {
+		out.Push(b)
+	}
+	for b in body0 {
+		out.Push(b)
+	}
+
+	// Column 1: REQUIRED FLOAT (F32) values [1.5f32, -2.25f32, 0.0f32]
+	let col1Offset = out.Len()
+	let body1: List[U8] = []
+	let fVals: List[F32] = [1.5 as F32, -2.25 as F32, 0.0 as F32]
+	for fv in fVals {
+		let bits = F32ToBits(fv)
+		body1.Push((bits & 0xFFu32) as U8)
+		body1.Push((bits >> 8u32 & 0xFFu32) as U8)
+		body1.Push((bits >> 16u32 & 0xFFu32) as U8)
+		body1.Push((bits >> 24u32 & 0xFFu32) as U8)
+	}
+	var pw1 = ThriftWriter.New()
+	pw1.BeginStruct()
+	pw1.WriteI32Field(1 as I16, PQ_PAGE_DATA)
+	pw1.WriteI32Field(2 as I16, body1.Len() as I32)
+	pw1.WriteI32Field(3 as I16, body1.Len() as I32)
+	pw1.WriteStructField(5 as I16)
+	pw1.WriteI32Field(1 as I16, 3 as I32)
+	pw1.WriteI32Field(2 as I16, PQ_ENC_PLAIN)
+	pw1.WriteI32Field(3 as I16, PQ_ENC_RLE)
+	pw1.WriteI32Field(4 as I16, PQ_ENC_RLE)
+	pw1.EndStruct()
+	pw1.EndStruct()
+	let ph1 = pw1.Bytes()
+	for b in ph1 {
+		out.Push(b)
+	}
+	for b in body1 {
+		out.Push(b)
+	}
+
+	// FileMetaData footer
+	var fw = ThriftWriter.New()
+	fw.BeginStruct()
+	fw.WriteI32Field(1 as I16, 1 as I32)
+	// Schema: root + 2 leaf REQUIRED cols
+	fw.WriteListField(2 as I16, THRIFT_STRUCT, 3)
+	fw.BeginStruct()
+	fw.WriteStringField(4 as I16, "schema")
+	fw.WriteI32Field(5 as I16, 2 as I32)
+	fw.EndStruct()
+	fw.BeginStruct()
+	fw.WriteI32Field(1 as I16, PQ_TYPE_INT32)
+	fw.WriteI32Field(3 as I16, PQ_REP_REQUIRED)
+	fw.WriteStringField(4 as I16, "i32_col")
+	fw.EndStruct()
+	fw.BeginStruct()
+	fw.WriteI32Field(1 as I16, PQ_TYPE_FLOAT)
+	fw.WriteI32Field(3 as I16, PQ_REP_REQUIRED)
+	fw.WriteStringField(4 as I16, "f32_col")
+	fw.EndStruct()
+	fw.WriteI64Field(3 as I16, 3)
+	// 1 row group
+	fw.WriteListField(4 as I16, THRIFT_STRUCT, 1)
+	fw.BeginStruct()
+	fw.WriteListField(1 as I16, THRIFT_STRUCT, 2)
+	// Chunk 0
+	fw.BeginStruct()
+	fw.WriteI64Field(2 as I16, col0Offset)
+	fw.WriteStructField(3 as I16)
+	fw.WriteI32Field(1 as I16, PQ_TYPE_INT32)
+	fw.WriteListField(2 as I16, THRIFT_I32, 1)
+	fw.WriteI32(PQ_ENC_PLAIN)
+	fw.WriteListField(3 as I16, THRIFT_BINARY, 1)
+	fw.WriteString("i32_col")
+	fw.WriteI32Field(4 as I16, 0 as I32)
+	fw.WriteI64Field(5 as I16, 3)
+	fw.WriteI64Field(6 as I16, ph0.Len() + body0.Len())
+	fw.WriteI64Field(7 as I16, ph0.Len() + body0.Len())
+	fw.WriteI64Field(9 as I16, col0Offset)
+	fw.EndStruct()
+	fw.EndStruct()
+	// Chunk 1
+	fw.BeginStruct()
+	fw.WriteI64Field(2 as I16, col1Offset)
+	fw.WriteStructField(3 as I16)
+	fw.WriteI32Field(1 as I16, PQ_TYPE_FLOAT)
+	fw.WriteListField(2 as I16, THRIFT_I32, 1)
+	fw.WriteI32(PQ_ENC_PLAIN)
+	fw.WriteListField(3 as I16, THRIFT_BINARY, 1)
+	fw.WriteString("f32_col")
+	fw.WriteI32Field(4 as I16, 0 as I32)
+	fw.WriteI64Field(5 as I16, 3)
+	fw.WriteI64Field(6 as I16, ph1.Len() + body1.Len())
+	fw.WriteI64Field(7 as I16, ph1.Len() + body1.Len())
+	fw.WriteI64Field(9 as I16, col1Offset)
+	fw.EndStruct()
+	fw.EndStruct()
+	fw.WriteI64Field(2 as I16, ph0.Len() + body0.Len() + ph1.Len() + body1.Len())
+	fw.WriteI64Field(3 as I16, 3)
+	fw.EndStruct()
+	fw.EndStruct()
+
+	let fBytes = fw.Bytes()
+	for b in fBytes {
+		out.Push(b)
+	}
+	let fLen = fBytes.Len() as U32
+	out.Push((fLen & 0xFFu32) as U8)
+	out.Push((fLen >> 8u32 & 0xFFu32) as U8)
+	out.Push((fLen >> 16u32 & 0xFFu32) as U8)
+	out.Push((fLen >> 24u32 & 0xFFu32) as U8)
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+
+	let df = match ReadParquet(out) {
+
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	t.Equal(df.NumRows(), 3)
+	match df.Column("i32_col") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(-10))
+			t.Assert(c.GetInt64(1) == .Some(0))
+			t.Assert(c.GetInt64(2) == .Some(123456))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match df.Column("f32_col") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(NearEq(v, 1.5, 1e-6))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(NearEq(v, -2.25, 1e-6))
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(2) {
+				.Some(v) => t.Assert(NearEq(v, 0.0, 1e-6))
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+}

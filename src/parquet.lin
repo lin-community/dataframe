@@ -1,0 +1,1550 @@
+//! Pure-Lin Snappy block codec, Parquet RLE/Bit-Packing Hybrid codec, and Apache Parquet reader/writer.
+
+/// Parquet compression codec identifiers (`CompressionCodec` in `parquet.thrift`).
+pub enum ParquetCompression {
+	Uncompressed
+	Snappy
+}
+
+def ParquetCompression {
+	pub fun ToThriftCode(self) -> I32 {
+		match self {
+			.Uncompressed => 0 as I32
+			.Snappy => 1 as I32
+		}
+	}
+
+	pub fun FromThriftCode(code: I32) -> ParquetCompression ! DataFrameError {
+		if code == 0 as I32 { return .Ok(.Uncompressed) }
+		if code == 1 as I32 { return .Ok(.Snappy) }
+		.Err(DataFrameError.ParquetError("unsupported Parquet compression codec"))
+	}
+}
+
+def ParquetCompression: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Uncompressed => "UNCOMPRESSED"
+			.Snappy => "SNAPPY"
+		}
+	}
+}
+
+/// Parquet physical types (`Type` in `parquet.thrift`).
+pub const PQ_TYPE_BOOLEAN: I32 = 0 as I32
+pub const PQ_TYPE_INT32: I32 = 1 as I32
+pub const PQ_TYPE_INT64: I32 = 2 as I32
+pub const PQ_TYPE_INT96: I32 = 3 as I32
+pub const PQ_TYPE_FLOAT: I32 = 4 as I32
+pub const PQ_TYPE_DOUBLE: I32 = 5 as I32
+pub const PQ_TYPE_BYTE_ARRAY: I32 = 6 as I32
+pub const PQ_TYPE_FIXED_LEN_BYTE_ARRAY: I32 = 7 as I32
+
+/// Parquet converted types (`ConvertedType` in `parquet.thrift`).
+pub const PQ_CONVERTED_UTF8: I32 = 0 as I32
+
+/// Parquet repetition types (`FieldRepetitionType` in `parquet.thrift`).
+pub const PQ_REP_REQUIRED: I32 = 0 as I32
+pub const PQ_REP_OPTIONAL: I32 = 1 as I32
+pub const PQ_REP_REPEATED: I32 = 2 as I32
+
+/// Parquet encodings (`Encoding` in `parquet.thrift`).
+pub const PQ_ENC_PLAIN: I32 = 0 as I32
+pub const PQ_ENC_RLE: I32 = 3 as I32
+pub const PQ_ENC_BIT_PACKED: I32 = 4 as I32
+
+/// Parquet page types (`PageType` in `parquet.thrift`).
+pub const PQ_PAGE_DATA: I32 = 0 as I32
+pub const PQ_PAGE_INDEX: I32 = 1 as I32
+pub const PQ_PAGE_DICTIONARY: I32 = 2 as I32
+pub const PQ_PAGE_DATA_V2: I32 = 3 as I32
+
+/// Options controlling Parquet serialization.
+pub struct ParquetWriteOptions {
+	pub compression: ParquetCompression = .Snappy
+	pub rowGroupSize: I64 = 65536
+}
+
+def ParquetWriteOptions {
+	pub fun Default() -> ParquetWriteOptions {
+		ParquetWriteOptions{}
+	}
+
+	pub fun Uncompressed() -> ParquetWriteOptions {
+		ParquetWriteOptions{ compression: .Uncompressed; rowGroupSize: 65536 }
+	}
+}
+
+/// Decoded Parquet `SchemaElement`.
+pub struct ParquetSchemaElement {
+	pub name: String
+	pub hasType: Bool
+	pub physType: I32
+	pub typeLength: I32
+	pub hasRepetition: Bool
+	pub repetitionType: I32
+	pub hasNumChildren: Bool
+	pub numChildren: I32
+	pub hasConvertedType: Bool
+	pub convertedType: I32
+	pub isLogicalString: Bool
+}
+
+/// Decoded Parquet `ColumnMetaData`.
+pub struct ParquetColumnMetaData {
+	pub physType: I32
+	pub encodings: List[I32]
+	pub pathInSchema: List[String]
+	pub codec: I32
+	pub numValues: I64
+	pub totalUncompressedSize: I64
+	pub totalCompressedSize: I64
+	pub dataPageOffset: I64
+}
+
+/// Decoded Parquet `ColumnChunk`.
+pub struct ParquetColumnChunk {
+	pub fileOffset: I64
+	pub hasMetaData: Bool
+	pub metaData: ParquetColumnMetaData
+}
+
+/// Decoded Parquet `RowGroup`.
+pub struct ParquetRowGroup {
+	pub columns: List[ParquetColumnChunk]
+	pub totalByteSize: I64
+	pub numRows: I64
+}
+
+/// Decoded Parquet `FileMetaData`.
+pub struct ParquetFileMetaData {
+	pub version: I32
+	pub schema: List[ParquetSchemaElement]
+	pub numRows: I64
+	pub rowGroups: List[ParquetRowGroup]
+	pub createdBy: String
+}
+
+/// Decoded Parquet `DataPageHeader`.
+pub struct ParquetDataPageHeader {
+	pub numValues: I32
+	pub encoding: I32
+	pub defLevelEncoding: I32
+	pub repLevelEncoding: I32
+}
+
+/// Decoded Parquet `PageHeader`.
+pub struct ParquetPageHeader {
+	pub pageType: I32
+	pub uncompressedPageSize: I32
+	pub compressedPageSize: I32
+	pub hasDataPageHeader: Bool
+	pub dataPageHeader: ParquetDataPageHeader
+}
+
+// --- Little-Endian Binary Helpers ---
+
+fun AppendLeU16(buf: List[U8], v: U16) {
+	buf.Push((v & 0xFFu16) as U8)
+	buf.Push((v >> 8u16 & 0xFFu16) as U8)
+}
+
+fun AppendLeU32(buf: List[U8], v: U32) {
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push((v >> 16u32 & 0xFFu32) as U8)
+	buf.Push((v >> 24u32 & 0xFFu32) as U8)
+}
+
+fun AppendLeU64(buf: List[U8], v: U64) {
+	buf.Push((v & 0xFFu64) as U8)
+	buf.Push((v >> 8u64 & 0xFFu64) as U8)
+	buf.Push((v >> 16u64 & 0xFFu64) as U8)
+	buf.Push((v >> 24u64 & 0xFFu64) as U8)
+	buf.Push((v >> 32u64 & 0xFFu64) as U8)
+	buf.Push((v >> 40u64 & 0xFFu64) as U8)
+	buf.Push((v >> 48u64 & 0xFFu64) as U8)
+	buf.Push((v >> 56u64 & 0xFFu64) as U8)
+}
+
+fun ReadLeU16(data: List[U8], pos: I64) -> U16 {
+	data[pos] as U16 | data[pos + 1] as U16 << 8u16
+}
+
+fun ReadLeU32(data: List[U8], pos: I64) -> U32 {
+	data[pos] as U32 | data[pos + 1] as U32 << 8u32 | data[pos + 2] as U32 << 16u32 | data[pos + 3] as U32 << 24u32
+}
+
+fun ReadLeU64(data: List[U8], pos: I64) -> U64 {
+	let lo = ReadLeU32(data, pos) as U64
+	let hi = ReadLeU32(data, pos + 4) as U64
+	lo | hi << 32u64
+}
+
+// --- Pure-Lin Snappy Raw Block Codec ---
+
+fun SnappyEmitLiteral(out: List[U8], src: List[U8], start: I64, length: I64) {
+	if length <= 0 { return }
+	let n = length - 1
+	if n < 60 {
+		out.Push(n as U8 << 2u8)
+	} else if n < 256 {
+		out.Push(60u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+	} else if n < 65536 {
+		out.Push(61u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+		out.Push((n >> 8 & 0xFF) as U8)
+	} else if n < 16777216 {
+		out.Push(62u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n >> 16 & 0xFF) as U8)
+	} else {
+		out.Push(63u8 << 2u8)
+		AppendLeU32(out, n as U32)
+	}
+	var i: I64 = 0
+	for i < length {
+		out.Push(src[start + i])
+		i += 1
+	}
+}
+
+fun SnappyEmitCopy(out: List[U8], offset: I64, length: I64) {
+	var rem = length
+	for rem > 0 {
+		if rem >= 4 && rem <= 11 && offset < 2048 {
+			let tag = ((offset >> 8 & 0x07) << 5 | (rem - 4 & 0x07) << 2 | 1) as U8
+			out.Push(tag)
+			out.Push((offset & 0xFF) as U8)
+			rem = 0
+		} else {
+			let chunk = if rem > 64 { 64 } else { rem }
+			if offset < 65536 {
+				let tag = ((chunk - 1 & 0x3F) << 2 | 2) as U8
+				out.Push(tag)
+				AppendLeU16(out, offset as U16)
+			} else {
+				let tag = ((chunk - 1 & 0x3F) << 2 | 3) as U8
+				out.Push(tag)
+				AppendLeU32(out, offset as U32)
+			}
+			rem -= chunk
+		}
+	}
+}
+
+fun SnappyHash4(src: List[U8], pos: I64) -> I64 {
+	let v = ReadLeU32(src, pos)
+	let h = v * 0x1E35A7BDu32 >> 20u32
+	(h & 0xFFFu32) as I64
+}
+
+/// Compresses `src` using the standard Snappy raw block format (compatible with Apache Parquet `SNAPPY`).
+pub fun SnappyCompress(src: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	let n = src.Len()
+	AppendVarint32(out, n as U32)
+	if n == 0 { return out }
+	if n < 4 {
+		SnappyEmitLiteral(out, src, 0, n)
+		return out
+	}
+
+	let table: List[I64] = []
+	var ti: I64 = 0
+	for ti < 4096 {
+		table.Push(-1)
+		ti += 1
+	}
+
+	var ip: I64 = 0
+	var nextEmit: I64 = 0
+	let limit = n - 4
+
+	for ip <= limit {
+		let h = SnappyHash4(src, ip)
+		let cand = table[h]
+		table[h] = ip
+
+		if cand >= 0 && ip - cand <= 65535 && src[cand] == src[ip] && src[cand + 1] == src[ip + 1] && src[cand + 2] == src[ip + 2] && src[cand + 3] == src[ip + 3] {
+			if ip > nextEmit {
+				SnappyEmitLiteral(out, src, nextEmit, ip - nextEmit)
+			}
+			let offset = ip - cand
+			var matchLen: I64 = 4
+			for ip + matchLen < n && src[cand + matchLen] == src[ip + matchLen] {
+				matchLen += 1
+			}
+			SnappyEmitCopy(out, offset, matchLen)
+			ip += matchLen
+			nextEmit = ip
+		} else {
+			ip += 1
+		}
+	}
+
+	if nextEmit < n {
+		SnappyEmitLiteral(out, src, nextEmit, n - nextEmit)
+	}
+	out
+}
+
+/// Decompresses a Snappy raw block buffer back to its original bytes.
+pub fun SnappyDecompress(src: List[U8]) -> List[U8] ! DataFrameError {
+	if src.Len() == 0 {
+		return .Err(DataFrameError.SnappyError("empty Snappy input"))
+	}
+	var pos: I64 = 0
+	var expectedLen: U32 = 0u32
+	var shift: U32 = 0u32
+	var doneVarint = false
+	for !doneVarint {
+		if pos >= src.Len() || shift >= 35u32 {
+			return .Err(DataFrameError.SnappyError("invalid uncompressed length varint"))
+		}
+		let b = src[pos]
+		pos += 1
+		expectedLen = expectedLen | (b & 0x7Fu8) as U32 << shift
+		if b & 0x80u8 == 0u8 {
+			doneVarint = true
+		} else {
+			shift += 7u32
+		}
+	}
+
+	let targetLen = expectedLen as I64
+	let out: List[U8] = []
+
+	for pos < src.Len() {
+		let tag = src[pos]
+		pos += 1
+		let tagType = tag & 0x03u8
+		if tagType == 0u8 {
+			// Literal
+			let lenCode = (tag >> 2u8) as I64
+			var litLen: I64 = 0
+			if lenCode < 60 {
+				litLen = lenCode + 1
+			} else {
+				let extraBytes = lenCode - 59
+				if pos + extraBytes > src.Len() {
+					return .Err(DataFrameError.SnappyError("truncated Snappy literal length"))
+				}
+				var v: I64 = 0
+				var eb: I64 = 0
+				for eb < extraBytes {
+					v = v | src[pos + eb] as I64 << eb * 8
+					eb += 1
+				}
+				pos += extraBytes
+				litLen = v + 1
+			}
+			if pos + litLen > src.Len() {
+				return .Err(DataFrameError.SnappyError("truncated Snappy literal payload"))
+			}
+			var i: I64 = 0
+			for i < litLen {
+				out.Push(src[pos + i])
+				i += 1
+			}
+			pos += litLen
+		} else if tagType == 1u8 {
+			// Copy with 1-byte offset
+			if pos >= src.Len() {
+				return .Err(DataFrameError.SnappyError("truncated Snappy copy-1 offset"))
+			}
+			let copyLen = (tag >> 2u8 & 0x07u8) as I64 + 4
+			let offset = (tag >> 5u8 & 0x07u8) as I64 << 8 | src[pos] as I64
+			pos += 1
+			if offset <= 0 || offset > out.Len() {
+				return .Err(DataFrameError.SnappyError("invalid Snappy copy-1 offset"))
+			}
+			var i: I64 = 0
+			for i < copyLen {
+				let b = out[out.Len() - offset]
+				out.Push(b)
+				i += 1
+			}
+		} else if tagType == 2u8 {
+			// Copy with 2-byte offset
+			if pos + 2 > src.Len() {
+				return .Err(DataFrameError.SnappyError("truncated Snappy copy-2 offset"))
+			}
+			let copyLen = (tag >> 2u8) as I64 + 1
+			let offset = ReadLeU16(src, pos) as I64
+			pos += 2
+			if offset <= 0 || offset > out.Len() {
+				return .Err(DataFrameError.SnappyError("invalid Snappy copy-2 offset"))
+			}
+			var i: I64 = 0
+			for i < copyLen {
+				let b = out[out.Len() - offset]
+				out.Push(b)
+				i += 1
+			}
+		} else {
+			// Copy with 4-byte offset
+			if pos + 4 > src.Len() {
+				return .Err(DataFrameError.SnappyError("truncated Snappy copy-4 offset"))
+			}
+			let copyLen = (tag >> 2u8) as I64 + 1
+			let offset = ReadLeU32(src, pos) as I64
+			pos += 4
+			if offset <= 0 || offset > out.Len() {
+				return .Err(DataFrameError.SnappyError("invalid Snappy copy-4 offset"))
+			}
+			var i: I64 = 0
+			for i < copyLen {
+				let b = out[out.Len() - offset]
+				out.Push(b)
+				i += 1
+			}
+		}
+		if out.Len() > targetLen {
+			return .Err(DataFrameError.SnappyError("Snappy decompressed output exceeded header length"))
+		}
+	}
+
+	if out.Len() != targetLen {
+		return .Err(DataFrameError.SnappyError("Snappy decompressed length mismatch"))
+	}
+	.Ok(out)
+}
+
+// --- Parquet RLE / Bit-Packing Hybrid Codec ---
+
+/// Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
+pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
+	let out: List[U8] = []
+	if bitWidth <= 0 || values.Len() == 0 { return out }
+	let byteWidth = (bitWidth + 7) / 8
+	let n = values.Len()
+	var i: I64 = 0
+
+	for i < n {
+		// Check if we have an RLE run of at least 8 identical values
+		let first = values[i]
+		var runLen: I64 = 1
+		for i + runLen < n && values[i + runLen] == first {
+			runLen += 1
+		}
+		if runLen >= 8 || i + runLen == n && runLen >= 2 {
+			let header = runLen as U32 << 1u32
+			AppendVarint32(out, header)
+			var bi: I64 = 0
+			for bi < byteWidth {
+				out.Push((first >> (bi * 8) as U32 & 0xFFu32) as U8)
+				bi += 1
+			}
+			i += runLen
+		} else {
+			// Bit-pack groups of 8 values until we hit a long RLE run or end
+			let packStart = i
+			var packCount: I64 = 0
+			for i + packCount < n {
+				// Stop before a run of >= 8 identical values if we already have at least one full group
+				if packCount > 0 && packCount % 8 == 0 {
+					let cur = values[i + packCount]
+					var ahead: I64 = 1
+					for i + packCount + ahead < n && ahead < 8 && values[i + packCount + ahead] == cur {
+						ahead += 1
+					}
+					if ahead >= 8 { break }
+				}
+				packCount += 1
+				if packCount >= 504 { break }
+			}
+			let numGroups = (packCount + 7) / 8
+			let header = numGroups as U32 << 1u32 | 1u32
+			AppendVarint32(out, header)
+
+			var g: I64 = 0
+			for g < numGroups {
+				var bitBuf: U64 = 0u64
+				var bitsInBuf: I64 = 0
+				var k: I64 = 0
+				for k < 8 {
+					let idx = packStart + g * 8 + k
+					let val = if idx < packStart + packCount { values[idx] as U64 } else { 0u64 }
+					let mask = if bitWidth >= 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
+					bitBuf = bitBuf | (val & mask) << bitsInBuf as U64
+					bitsInBuf += bitWidth
+					for bitsInBuf >= 8 {
+						out.Push((bitBuf & 0xFFu64) as U8)
+						bitBuf = bitBuf >> 8u64
+						bitsInBuf -= 8
+					}
+					k += 1
+				}
+				if bitsInBuf > 0 {
+					out.Push((bitBuf & 0xFFu64) as U8)
+				}
+				g += 1
+			}
+			i += packCount
+		}
+	}
+	out
+}
+
+/// Decodes `count` integers from Parquet's RLE/Bit-Packing Hybrid byte stream.
+pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> List[U32] ! DataFrameError {
+	let out: List[U32] = []
+	if count < 0 || bitWidth < 0 || bitWidth > 32 {
+		return .Err(DataFrameError.ParquetError("invalid RLE hybrid parameters"))
+	}
+	if count == 0 { return .Ok(out) }
+	if bitWidth == 0 {
+		var i: I64 = 0
+		for i < count {
+			out.Push(0u32)
+			i += 1
+		}
+		return .Ok(out)
+	}
+
+	let byteWidth = (bitWidth + 7) / 8
+	let mask = if bitWidth == 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
+	var pos: I64 = 0
+
+	for out.Len() < count {
+		if pos >= data.Len() {
+			return .Err(DataFrameError.ParquetError("truncated RLE hybrid stream"))
+		}
+		var header: U32 = 0u32
+		var shift: U32 = 0u32
+		var doneVar = false
+		for !doneVar {
+			if pos >= data.Len() || shift >= 35u32 {
+				return .Err(DataFrameError.ParquetError("invalid RLE hybrid header varint"))
+			}
+			let b = data[pos]
+			pos += 1
+			header = header | (b & 0x7Fu8) as U32 << shift
+			if b & 0x80u8 == 0u8 {
+				doneVar = true
+			} else {
+				shift += 7u32
+			}
+		}
+
+		if header & 1u32 == 0u32 {
+			// RLE run
+			let runLen = (header >> 1u32) as I64
+			if pos + byteWidth > data.Len() {
+				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
+			}
+			var val: U32 = 0u32
+			var bi: I64 = 0
+			for bi < byteWidth {
+				val = val | data[pos + bi] as U32 << (bi * 8) as U32
+				bi += 1
+			}
+			pos += byteWidth
+			var k: I64 = 0
+			for k < runLen && out.Len() < count {
+				out.Push(val)
+				k += 1
+			}
+		} else {
+			// Bit-packed run
+			let numGroups = (header >> 1u32) as I64
+			let totalBytes = numGroups * bitWidth
+			if pos + totalBytes > data.Len() {
+				return .Err(DataFrameError.ParquetError("truncated bit-packed run"))
+			}
+			let totalVals = numGroups * 8
+			var bitBuf: U64 = 0u64
+			var bitsInBuf: I64 = 0
+			let endPos = pos + totalBytes
+			var vIdx: I64 = 0
+			for vIdx < totalVals {
+				for bitsInBuf < bitWidth && pos < endPos {
+					bitBuf = bitBuf | data[pos] as U64 << bitsInBuf as U64
+					bitsInBuf += 8
+					pos += 1
+				}
+				let v = (bitBuf & mask) as U32
+				bitBuf = bitBuf >> bitWidth as U64
+				bitsInBuf -= bitWidth
+				if out.Len() < count {
+					out.Push(v)
+				}
+				vIdx += 1
+			}
+			pos = endPos
+		}
+	}
+	.Ok(out)
+}
+
+// --- Parquet Thrift Metadata Serialization ---
+
+fun WriteSchemaElement(var w: ThriftWriter, elem: ParquetSchemaElement) {
+	w.BeginStruct()
+	if elem.hasType {
+		w.WriteI32Field(1 as I16, elem.physType)
+	}
+	if elem.typeLength > 0 as I32 {
+		w.WriteI32Field(2 as I16, elem.typeLength)
+	}
+	if elem.hasRepetition {
+		w.WriteI32Field(3 as I16, elem.repetitionType)
+	}
+	w.WriteStringField(4 as I16, elem.name)
+	if elem.hasNumChildren {
+		w.WriteI32Field(5 as I16, elem.numChildren)
+	}
+	if elem.hasConvertedType {
+		w.WriteI32Field(6 as I16, elem.convertedType)
+	}
+	if elem.isLogicalString {
+		// Field 10: LogicalType union -> Field 1: StringType (empty struct)
+		w.WriteStructField(10 as I16)
+		w.WriteStructField(1 as I16)
+		w.EndStruct()
+		w.EndStruct()
+	}
+	w.EndStruct()
+}
+
+fun WritePageHeader(var w: ThriftWriter, hdr: ParquetPageHeader) {
+	w.BeginStruct()
+	w.WriteI32Field(1 as I16, hdr.pageType)
+	w.WriteI32Field(2 as I16, hdr.uncompressedPageSize)
+	w.WriteI32Field(3 as I16, hdr.compressedPageSize)
+	if hdr.hasDataPageHeader {
+		w.WriteStructField(5 as I16)
+		w.WriteI32Field(1 as I16, hdr.dataPageHeader.numValues)
+		w.WriteI32Field(2 as I16, hdr.dataPageHeader.encoding)
+		w.WriteI32Field(3 as I16, hdr.dataPageHeader.defLevelEncoding)
+		w.WriteI32Field(4 as I16, hdr.dataPageHeader.repLevelEncoding)
+		w.EndStruct()
+	}
+	w.EndStruct()
+}
+
+fun WriteColumnMetaData(var w: ThriftWriter, cm: ParquetColumnMetaData) {
+	w.BeginStruct()
+	w.WriteI32Field(1 as I16, cm.physType)
+	w.WriteListField(2 as I16, THRIFT_I32, cm.encodings.Len())
+	for enc in cm.encodings {
+		w.WriteI32(enc)
+	}
+	w.WriteListField(3 as I16, THRIFT_BINARY, cm.pathInSchema.Len())
+	for p in cm.pathInSchema {
+		w.WriteString(p)
+	}
+	w.WriteI32Field(4 as I16, cm.codec)
+	w.WriteI64Field(5 as I16, cm.numValues)
+	w.WriteI64Field(6 as I16, cm.totalUncompressedSize)
+	w.WriteI64Field(7 as I16, cm.totalCompressedSize)
+	w.WriteI64Field(9 as I16, cm.dataPageOffset)
+	w.EndStruct()
+}
+
+fun WriteColumnChunk(var w: ThriftWriter, cc: ParquetColumnChunk) {
+	w.BeginStruct()
+	w.WriteI64Field(2 as I16, cc.fileOffset)
+	if cc.hasMetaData {
+		w.WriteFieldHeader(3 as I16, THRIFT_STRUCT)
+		WriteColumnMetaData(var w, cc.metaData)
+	}
+	w.EndStruct()
+}
+
+fun WriteRowGroup(var w: ThriftWriter, rg: ParquetRowGroup) {
+	w.BeginStruct()
+	w.WriteListField(1 as I16, THRIFT_STRUCT, rg.columns.Len())
+	for cc in rg.columns {
+		WriteColumnChunk(var w, cc)
+	}
+	w.WriteI64Field(2 as I16, rg.totalByteSize)
+	w.WriteI64Field(3 as I16, rg.numRows)
+	w.EndStruct()
+}
+
+fun WriteFileMetaData(var w: ThriftWriter, meta: ParquetFileMetaData) {
+	w.BeginStruct()
+	w.WriteI32Field(1 as I16, meta.version)
+	w.WriteListField(2 as I16, THRIFT_STRUCT, meta.schema.Len())
+	for se in meta.schema {
+		WriteSchemaElement(var w, se)
+	}
+	w.WriteI64Field(3 as I16, meta.numRows)
+	w.WriteListField(4 as I16, THRIFT_STRUCT, meta.rowGroups.Len())
+	for rg in meta.rowGroups {
+		WriteRowGroup(var w, rg)
+	}
+	if meta.createdBy.Len() > 0 {
+		w.WriteStringField(6 as I16, meta.createdBy)
+	}
+	w.EndStruct()
+}
+
+// --- Parquet Thrift Metadata Deserialization ---
+
+fun ReadSchemaElement(var r: ThriftReader) -> ParquetSchemaElement ! DataFrameError {
+	var elem = ParquetSchemaElement{
+		name: ""
+		hasType: false
+		physType: 0 as I32
+		typeLength: 0 as I32
+		hasRepetition: false
+		repetitionType: 0 as I32
+		hasNumChildren: false
+		numChildren: 0 as I32
+		hasConvertedType: false
+		convertedType: 0 as I32
+		isLogicalString: false
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_I32 {
+			elem.physType = try r.ReadI32()
+			elem.hasType = true
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_I32 {
+			elem.typeLength = try r.ReadI32()
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_I32 {
+			elem.repetitionType = try r.ReadI32()
+			elem.hasRepetition = true
+		} else if fh.fieldId == 4 as I16 && fh.fieldType == THRIFT_BINARY {
+			elem.name = try r.ReadString()
+		} else if fh.fieldId == 5 as I16 && fh.fieldType == THRIFT_I32 {
+			elem.numChildren = try r.ReadI32()
+			elem.hasNumChildren = true
+		} else if fh.fieldId == 6 as I16 && fh.fieldType == THRIFT_I32 {
+			elem.convertedType = try r.ReadI32()
+			elem.hasConvertedType = true
+		} else if fh.fieldId == 10 as I16 && fh.fieldType == THRIFT_STRUCT {
+			r.BeginStruct()
+			for {
+				let lfh = try r.ReadFieldHeader()
+				if lfh.stop { break }
+				if lfh.fieldId == 1 as I16 && lfh.fieldType == THRIFT_STRUCT {
+					elem.isLogicalString = true
+				}
+				try r.Skip(lfh.fieldType)
+			}
+			r.EndStruct()
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(elem)
+}
+
+fun ReadDataPageHeader(var r: ThriftReader) -> ParquetDataPageHeader ! DataFrameError {
+	var hdr = ParquetDataPageHeader{
+		numValues: 0 as I32
+		encoding: 0 as I32
+		defLevelEncoding: 0 as I32
+		repLevelEncoding: 0 as I32
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.numValues = try r.ReadI32()
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.encoding = try r.ReadI32()
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.defLevelEncoding = try r.ReadI32()
+		} else if fh.fieldId == 4 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.repLevelEncoding = try r.ReadI32()
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}
+
+fun ReadPageHeader(var r: ThriftReader) -> ParquetPageHeader ! DataFrameError {
+	var hdr = ParquetPageHeader{
+		pageType: 0 as I32
+		uncompressedPageSize: 0 as I32
+		compressedPageSize: 0 as I32
+		hasDataPageHeader: false
+		dataPageHeader: ParquetDataPageHeader{
+		numValues: 0 as I32
+		encoding: 0 as I32
+		defLevelEncoding: 0 as I32
+		repLevelEncoding: 0 as I32
+	}
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.pageType = try r.ReadI32()
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.uncompressedPageSize = try r.ReadI32()
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_I32 {
+			hdr.compressedPageSize = try r.ReadI32()
+		} else if fh.fieldId == 5 as I16 && fh.fieldType == THRIFT_STRUCT {
+			hdr.dataPageHeader = try ReadDataPageHeader(var r)
+			hdr.hasDataPageHeader = true
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}
+
+fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrameError {
+	let encs: List[I32] = []
+	let paths: List[String] = []
+	var cm = ParquetColumnMetaData{
+		physType: 0 as I32
+		encodings: encs
+		pathInSchema: paths
+		codec: 0 as I32
+		numValues: 0
+		totalUncompressedSize: 0
+		totalCompressedSize: 0
+		dataPageOffset: 0
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_I32 {
+			cm.physType = try r.ReadI32()
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_LIST {
+			let lh = try r.ReadListHeader()
+			var i: I64 = 0
+			for i < lh.size {
+				cm.encodings.Push(try r.ReadI32())
+				i += 1
+			}
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_LIST {
+			let lh = try r.ReadListHeader()
+			var i: I64 = 0
+			for i < lh.size {
+				cm.pathInSchema.Push(try r.ReadString())
+				i += 1
+			}
+		} else if fh.fieldId == 4 as I16 && fh.fieldType == THRIFT_I32 {
+			cm.codec = try r.ReadI32()
+		} else if fh.fieldId == 5 as I16 && fh.fieldType == THRIFT_I64 {
+			cm.numValues = try r.ReadI64()
+		} else if fh.fieldId == 6 as I16 && fh.fieldType == THRIFT_I64 {
+			cm.totalUncompressedSize = try r.ReadI64()
+		} else if fh.fieldId == 7 as I16 && fh.fieldType == THRIFT_I64 {
+			cm.totalCompressedSize = try r.ReadI64()
+		} else if fh.fieldId == 9 as I16 && fh.fieldType == THRIFT_I64 {
+			cm.dataPageOffset = try r.ReadI64()
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cm)
+}
+
+fun ReadColumnChunk(var r: ThriftReader) -> ParquetColumnChunk ! DataFrameError {
+	var cc = ParquetColumnChunk{
+		fileOffset: 0
+		hasMetaData: false
+		metaData: ParquetColumnMetaData{
+		physType: 0 as I32
+		encodings: []
+		pathInSchema: []
+		codec: 0 as I32
+		numValues: 0
+		totalUncompressedSize: 0
+		totalCompressedSize: 0
+		dataPageOffset: 0
+	}
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_I64 {
+			cc.fileOffset = try r.ReadI64()
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_STRUCT {
+			cc.metaData = try ReadColumnMetaData(var r)
+			cc.hasMetaData = true
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cc)
+}
+
+fun ReadRowGroup(var r: ThriftReader) -> ParquetRowGroup ! DataFrameError {
+	let cols: List[ParquetColumnChunk] = []
+	var rg = ParquetRowGroup{ columns: cols; totalByteSize: 0; numRows: 0 }
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_LIST {
+			let lh = try r.ReadListHeader()
+			var i: I64 = 0
+			for i < lh.size {
+				rg.columns.Push(try ReadColumnChunk(var r))
+				i += 1
+			}
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_I64 {
+			rg.totalByteSize = try r.ReadI64()
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_I64 {
+			rg.numRows = try r.ReadI64()
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(rg)
+}
+
+fun ReadFileMetaData(var r: ThriftReader) -> ParquetFileMetaData ! DataFrameError {
+	let schema: List[ParquetSchemaElement] = []
+	let rowGroups: List[ParquetRowGroup] = []
+	var meta = ParquetFileMetaData{
+		version: 1 as I32
+		schema: schema
+		numRows: 0
+		rowGroups: rowGroups
+		createdBy: ""
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		if fh.fieldId == 1 as I16 && fh.fieldType == THRIFT_I32 {
+			meta.version = try r.ReadI32()
+		} else if fh.fieldId == 2 as I16 && fh.fieldType == THRIFT_LIST {
+			let lh = try r.ReadListHeader()
+			var i: I64 = 0
+			for i < lh.size {
+				meta.schema.Push(try ReadSchemaElement(var r))
+				i += 1
+			}
+		} else if fh.fieldId == 3 as I16 && fh.fieldType == THRIFT_I64 {
+			meta.numRows = try r.ReadI64()
+		} else if fh.fieldId == 4 as I16 && fh.fieldType == THRIFT_LIST {
+			let lh = try r.ReadListHeader()
+			var i: I64 = 0
+			for i < lh.size {
+				meta.rowGroups.Push(try ReadRowGroup(var r))
+				i += 1
+			}
+		} else if fh.fieldId == 6 as I16 && fh.fieldType == THRIFT_BINARY {
+			meta.createdBy = try r.ReadString()
+		} else {
+			try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(meta)
+}
+
+// --- Parquet PLAIN Page Encoding & Decoding ---
+
+fun ParquetPhysTypeForDType(dt: DataType) -> I32 {
+	match dt {
+		.Int64 => PQ_TYPE_INT64
+		.Float64 => PQ_TYPE_DOUBLE
+		.Bool => PQ_TYPE_BOOLEAN
+		.Utf8 => PQ_TYPE_BYTE_ARRAY
+		.Binary => PQ_TYPE_BYTE_ARRAY
+	}
+}
+
+fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U8] {
+	let body: List[U8] = []
+	// Definition levels (OPTIONAL column -> maxDefLevel = 1, bitWidth = 1)
+	let defLevels: List[U32] = []
+	var i: I64 = 0
+	for i < rowCount {
+		let r = rowStart + i
+		defLevels.Push(if col.validity[r] { 1u32 } else { 0u32 })
+		i += 1
+	}
+	let rleBytes = EncodeRleHybrid(defLevels, 1)
+	AppendLeU32(body, rleBytes.Len() as U32)
+	for b in rleBytes {
+		body.Push(b)
+	}
+
+	// PLAIN encoded non-null values
+	match col.dtype {
+		.Int64 => {
+			let raw = col.RawInt64()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					AppendLeU64(body, raw[r] as U64)
+				}
+				i += 1
+			}
+		}
+		.Float64 => {
+			let raw = col.RawFloat64()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					AppendLeU64(body, F64ToBits(raw[r]))
+				}
+				i += 1
+			}
+		}
+		.Bool => {
+			let raw = col.RawBool()
+			var curByte: U8 = 0u8
+			var bitPos: U8 = 0u8
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					if raw[r] {
+						curByte = curByte | 1u8 << bitPos
+					}
+					bitPos += 1u8
+					if bitPos == 8u8 {
+						body.Push(curByte)
+						curByte = 0u8
+						bitPos = 0u8
+					}
+				}
+				i += 1
+			}
+			if bitPos > 0u8 {
+				body.Push(curByte)
+			}
+		}
+		.Utf8 => {
+			let raw = col.RawUtf8()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					let s = raw[r]
+					AppendLeU32(body, s.Len() as U32)
+					var bi: I64 = 0
+					for bi < s.Len() {
+						body.Push(s.ByteAt(bi))
+						bi += 1
+					}
+				}
+				i += 1
+			}
+		}
+		.Binary => {
+			let raw = col.RawBinary()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					let bytes = raw[r]
+					AppendLeU32(body, bytes.Len() as U32)
+					for b in bytes {
+						body.Push(b)
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	body
+}
+
+fun AppendMagicPar1(out: List[U8]) {
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+}
+
+fun CheckMagicPar1(data: List[U8], offset: I64) -> Bool {
+	if offset < 0 || offset + 4 > data.Len() { return false }
+	data[offset] == b'P' && data[offset + 1] == b'A' && data[offset + 2] == b'R' && data[offset + 3] == b'1'
+}
+
+/// Serializes `df` to an Apache Parquet byte buffer with default options (Snappy compression).
+pub fun WriteParquet(df: DataFrame) -> List[U8] ! DataFrameError {
+	WriteParquetWith(df, ParquetWriteOptions.Default())
+}
+
+/// Serializes `df` to an Apache Parquet byte buffer according to `opts`.
+pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] ! DataFrameError {
+	if opts.rowGroupSize <= 0 {
+		return .Err(DataFrameError.InvalidArgument("rowGroupSize must be positive"))
+	}
+
+	let out: List[U8] = []
+	AppendMagicPar1(out)
+
+	let cols = df.Columns()
+	let totalRows = df.NumRows()
+
+	// Build Parquet schema
+	let schema: List[ParquetSchemaElement] = []
+	schema.Push(ParquetSchemaElement{
+		name: "schema"
+		hasType: false
+		physType: 0 as I32
+		typeLength: 0 as I32
+		hasRepetition: false
+		repetitionType: 0 as I32
+		hasNumChildren: true
+		numChildren: cols.Len() as I32
+		hasConvertedType: false
+		convertedType: 0 as I32
+		isLogicalString: false
+	})
+
+	for col in cols {
+		let isUtf8 = match col.dtype {
+			.Utf8 => true
+			_ => false
+		}
+		schema.Push(ParquetSchemaElement{
+			name: col.name
+			hasType: true
+			physType: ParquetPhysTypeForDType(col.dtype)
+			typeLength: 0 as I32
+			hasRepetition: true
+			repetitionType: PQ_REP_OPTIONAL
+			hasNumChildren: false
+			numChildren: 0 as I32
+			hasConvertedType: isUtf8
+			convertedType: PQ_CONVERTED_UTF8
+			isLogicalString: isUtf8
+		})
+	}
+
+	// Write row groups
+	let rowGroups: List[ParquetRowGroup] = []
+	var rowStart: I64 = 0
+	for rowStart < totalRows {
+		let rem = totalRows - rowStart
+		let rgRows = if rem > opts.rowGroupSize { opts.rowGroupSize } else { rem }
+		let chunks: List[ParquetColumnChunk] = []
+		var rgByteSize: I64 = 0
+
+		for col in cols {
+			let dataPageOffset = out.Len()
+			let uncompressedBody = EncodePlainDataPageBody(col, rowStart, rgRows)
+			let compressedBody = match opts.compression {
+				.Uncompressed => uncompressedBody
+				.Snappy => SnappyCompress(uncompressedBody)
+			}
+
+			let pageHdr = ParquetPageHeader{
+				pageType: PQ_PAGE_DATA
+				uncompressedPageSize: uncompressedBody.Len() as I32
+				compressedPageSize: compressedBody.Len() as I32
+				hasDataPageHeader: true
+				dataPageHeader: ParquetDataPageHeader{
+				numValues: rgRows as I32
+				encoding: PQ_ENC_PLAIN
+				defLevelEncoding: PQ_ENC_RLE
+				repLevelEncoding: PQ_ENC_RLE
+			}
+			}
+
+			var pw = ThriftWriter.New()
+			WritePageHeader(var pw, pageHdr)
+			let pageHdrBytes = pw.Bytes()
+
+			for b in pageHdrBytes {
+				out.Push(b)
+			}
+			for b in compressedBody {
+				out.Push(b)
+			}
+
+			let totalUncomp = pageHdrBytes.Len() + uncompressedBody.Len()
+			let totalComp = pageHdrBytes.Len() + compressedBody.Len()
+			rgByteSize += totalUncomp
+
+			let encs: List[I32] = [PQ_ENC_PLAIN, PQ_ENC_RLE]
+			let pathList: List[String] = [col.name]
+			let cm = ParquetColumnMetaData{
+				physType: ParquetPhysTypeForDType(col.dtype)
+				encodings: encs
+				pathInSchema: pathList
+				codec: opts.compression.ToThriftCode()
+				numValues: rgRows
+				totalUncompressedSize: totalUncomp
+				totalCompressedSize: totalComp
+				dataPageOffset: dataPageOffset
+			}
+			chunks.Push(ParquetColumnChunk{ fileOffset: dataPageOffset; hasMetaData: true; metaData: cm })
+		}
+
+		rowGroups.Push(ParquetRowGroup{ columns: chunks; totalByteSize: rgByteSize; numRows: rgRows })
+		rowStart += rgRows
+	}
+
+	// Write footer metadata + 4-byte footerLen + trailing PAR1
+	let fileMeta = ParquetFileMetaData{
+		version: 1 as I32
+		schema: schema
+		numRows: totalRows
+		rowGroups: rowGroups
+		createdBy: "lin-dataframe 0.1.0"
+	}
+	var fw = ThriftWriter.New()
+	WriteFileMetaData(var fw, fileMeta)
+	let footerBytes = fw.Bytes()
+	for b in footerBytes {
+		out.Push(b)
+	}
+	AppendLeU32(out, footerBytes.Len() as U32)
+	AppendMagicPar1(out)
+	.Ok(out)
+}
+
+/// Validates Parquet magic bytes and decodes the Thrift `FileMetaData` footer.
+pub fun ReadParquetMetaData(data: List[U8]) -> ParquetFileMetaData ! DataFrameError {
+	if data.Len() < 12 {
+		return .Err(DataFrameError.ParquetError("Parquet buffer too short (minimum 12 bytes)"))
+	}
+	if !CheckMagicPar1(data, 0) {
+		return .Err(DataFrameError.ParquetError("invalid Parquet header magic (expected PAR1)"))
+	}
+	if !CheckMagicPar1(data, data.Len() - 4) {
+		return .Err(DataFrameError.ParquetError("invalid Parquet footer magic (expected PAR1)"))
+	}
+	let footerLen = ReadLeU32(data, data.Len() - 8) as I64
+	if footerLen <= 0 || footerLen > data.Len() - 12 {
+		return .Err(DataFrameError.ParquetError("invalid Parquet footer length"))
+	}
+	let footerStart = data.Len() - 8 - footerLen
+	let footerSlice: List[U8] = []
+	var i: I64 = 0
+	for i < footerLen {
+		footerSlice.Push(data[footerStart + i])
+		i += 1
+	}
+	var reader = ThriftReader.New(footerSlice)
+	ReadFileMetaData(var reader)
+}
+
+fun DataTypeFromSchema(elem: ParquetSchemaElement) -> DataType ! DataFrameError {
+	if elem.physType == PQ_TYPE_BOOLEAN { return .Ok(.Bool) }
+	if elem.physType == PQ_TYPE_INT32 || elem.physType == PQ_TYPE_INT64 {
+		return .Ok(.Int64)
+	}
+	if elem.physType == PQ_TYPE_FLOAT || elem.physType == PQ_TYPE_DOUBLE {
+		return .Ok(.Float64)
+	}
+	if elem.physType == PQ_TYPE_BYTE_ARRAY {
+		if elem.isLogicalString || elem.hasConvertedType && elem.convertedType == PQ_CONVERTED_UTF8 {
+			return .Ok(.Utf8)
+		}
+		return .Ok(.Binary)
+	}
+	.Err(DataFrameError.ParquetError("unsupported Parquet physical type"))
+}
+
+/// Decodes a standard Apache Parquet file buffer into a `DataFrame`.
+/// Supports UNCOMPRESSED and SNAPPY codecs, PLAIN encoding, RLE/Bit-Packing definition levels,
+/// nullable and required columns, and multi-row-group files.
+pub fun ReadParquet(data: List[U8]) -> DataFrame ! DataFrameError {
+	let meta = try ReadParquetMetaData(data)
+	if meta.schema.Len() == 0 {
+		return .Err(DataFrameError.ParquetError("Parquet file has empty schema"))
+	}
+
+	// Collect leaf schema elements (flat table schema)
+	let leafSchemas: List[ParquetSchemaElement] = []
+	var si: I64 = 1
+	for si < meta.schema.Len() {
+		let se = meta.schema[si]
+		if se.hasType {
+			leafSchemas.Push(se)
+		}
+		si += 1
+	}
+
+	let ncols = leafSchemas.Len()
+	if ncols == 0 { return .Ok(DataFrame.Empty()) }
+
+	// Per-column accumulators across all row groups
+	let colScalars: List[List[Scalar]] = []
+	let colTypes: List[DataType] = []
+	var ci: I64 = 0
+	for ci < ncols {
+		let dt = try DataTypeFromSchema(leafSchemas[ci])
+		colTypes.Push(dt)
+		let emptyList: List[Scalar] = []
+		colScalars.Push(emptyList)
+		ci += 1
+	}
+
+	// Decode every row group and column chunk
+	let dataEndLimit = data.Len() - 8
+	for rg in meta.rowGroups {
+		if rg.columns.Len() != ncols {
+			return .Err(DataFrameError.ParquetError("row group column count does not match schema"))
+		}
+		var colIdx: I64 = 0
+		for colIdx < ncols {
+			let chunk = rg.columns[colIdx]
+			if !chunk.hasMetaData {
+				return .Err(DataFrameError.ParquetError("column chunk missing inline metadata"))
+			}
+			let cm = chunk.metaData
+			let schemaElem = leafSchemas[colIdx]
+			let isOptional = !schemaElem.hasRepetition || schemaElem.repetitionType == PQ_REP_OPTIONAL
+			let codec = try ParquetCompression.FromThriftCode(cm.codec)
+
+			var pagePos = cm.dataPageOffset
+			if pagePos < 4 || pagePos >= dataEndLimit {
+				return .Err(DataFrameError.ParquetError("column chunk data_page_offset out of bounds"))
+			}
+
+			var valuesRead: I64 = 0
+			let targetVals = cm.numValues
+
+			for valuesRead < targetVals {
+				var pr = ThriftReader.NewAt(data, pagePos)
+				let pageHdr = try ReadPageHeader(var pr)
+				let bodyStart = pr.Pos()
+				let compSize = pageHdr.compressedPageSize as I64
+				let uncompSize = pageHdr.uncompressedPageSize as I64
+				if compSize < 0 || uncompSize < 0 || bodyStart + compSize > dataEndLimit {
+					return .Err(DataFrameError.ParquetError("Parquet page body exceeds file bounds"))
+				}
+
+				if pageHdr.pageType != PQ_PAGE_DATA {
+					// Skip non-data pages (e.g. index pages)
+					pagePos = bodyStart + compSize
+					continue
+				}
+				if !pageHdr.hasDataPageHeader {
+					return .Err(DataFrameError.ParquetError("DATA_PAGE missing DataPageHeader"))
+				}
+				let dph = pageHdr.dataPageHeader
+				if dph.encoding != PQ_ENC_PLAIN {
+					return .Err(DataFrameError.ParquetError("unsupported Parquet data page encoding (expected PLAIN)"))
+				}
+				let pageNumValues = dph.numValues as I64
+				if pageNumValues < 0 {
+					return .Err(DataFrameError.ParquetError("negative num_values in DataPageHeader"))
+				}
+
+				let rawSlice: List[U8] = []
+				var bi: I64 = 0
+				for bi < compSize {
+					rawSlice.Push(data[bodyStart + bi])
+					bi += 1
+				}
+				let pageBytes = match codec {
+					.Uncompressed => rawSlice
+					.Snappy => try SnappyDecompress(rawSlice)
+				}
+				if pageBytes.Len() != uncompSize {
+					return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+				}
+
+				// Decode definition levels if column is OPTIONAL
+				var valOffset: I64 = 0
+				let validity: List[Bool] = []
+				if isOptional {
+					if dph.defLevelEncoding != PQ_ENC_RLE {
+						return .Err(DataFrameError.ParquetError("unsupported definition level encoding (expected RLE)"))
+					}
+					if pageBytes.Len() < 4 {
+						return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
+					}
+					let defByteLen = ReadLeU32(pageBytes, 0) as I64
+					if defByteLen < 0 || 4 + defByteLen > pageBytes.Len() {
+						return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
+					}
+					let defSlice: List[U8] = []
+					var di: I64 = 0
+					for di < defByteLen {
+						defSlice.Push(pageBytes[4 + di])
+						di += 1
+					}
+					let levels = try DecodeRleHybrid(defSlice, 1, pageNumValues)
+					for lv in levels {
+						validity.Push(lv != 0u32)
+					}
+					valOffset = 4 + defByteLen
+				} else {
+					var vi: I64 = 0
+					for vi < pageNumValues {
+						validity.Push(true)
+						vi += 1
+					}
+				}
+
+				// Decode PLAIN values for non-null rows
+				try DecodePlainValuesInto(colScalars[colIdx], pageBytes, valOffset, schemaElem.physType, colTypes[colIdx], validity)
+
+				valuesRead += pageNumValues
+				pagePos = bodyStart + compSize
+			}
+			colIdx += 1
+		}
+	}
+
+	// Build final Series and DataFrame
+	let outSeries: List[Series] = []
+	ci = 0
+	for ci < ncols {
+		let s = try Series.FromScalars(leafSchemas[ci].name, colTypes[ci], colScalars[ci])
+		outSeries.Push(s)
+		ci += 1
+	}
+	DataFrame.New(outSeries)
+}
+
+fun DecodePlainValuesInto(dest: List[Scalar], pageBytes: List[U8], startPos: I64, physType: I32, dtype: DataType, validity: List[Bool]) -> Unit ! DataFrameError {
+	var pos = startPos
+	let n = validity.Len()
+	if physType == PQ_TYPE_BOOLEAN {
+		var bitIdx: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				let byteIdx = pos + bitIdx / 8
+				if byteIdx >= pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN BOOLEAN data"))
+				}
+				let bit = pageBytes[byteIdx] >> (bitIdx % 8) as U8 & 1u8
+				dest.Push(.Bool(bit != 0u8))
+				bitIdx += 1
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_INT32 {
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				if pos + 4 > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN INT32 data"))
+				}
+				let v = ReadLeU32(pageBytes, pos) as I32 as I64
+				pos += 4
+				dest.Push(.Int64(v))
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_INT64 {
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				if pos + 8 > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN INT64 data"))
+				}
+				let v = ReadLeU64(pageBytes, pos) as I64
+				pos += 8
+				dest.Push(.Int64(v))
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_FLOAT {
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				if pos + 4 > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN FLOAT data"))
+				}
+				let f = F32FromBits(ReadLeU32(pageBytes, pos))
+				pos += 4
+				dest.Push(.Float64(f as F64))
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_DOUBLE {
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				if pos + 8 > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN DOUBLE data"))
+				}
+				let d = F64FromBits(ReadLeU64(pageBytes, pos))
+				pos += 8
+				dest.Push(.Float64(d))
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_BYTE_ARRAY {
+		let isUtf8 = match dtype {
+			.Utf8 => true
+			_ => false
+		}
+		var i: I64 = 0
+		for i < n {
+			if !validity[i] {
+				dest.Push(.Null)
+			} else {
+				if pos + 4 > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+				}
+				let blen = ReadLeU32(pageBytes, pos) as I64
+				pos += 4
+				if blen < 0 || pos + blen > pageBytes.Len() {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY payload"))
+				}
+				if isUtf8 {
+					let sb = StringBuilder.New()
+					var bi: I64 = 0
+					for bi < blen {
+						sb.AppendByte(pageBytes[pos + bi])
+						bi += 1
+					}
+					dest.Push(.Utf8(sb.Build()))
+				} else {
+					let bytes: List[U8] = []
+					var bi: I64 = 0
+					for bi < blen {
+						bytes.Push(pageBytes[pos + bi])
+						bi += 1
+					}
+					dest.Push(.Binary(bytes))
+				}
+				pos += blen
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	.Err(DataFrameError.ParquetError("unsupported Parquet physical type in PLAIN decoder"))
+}
