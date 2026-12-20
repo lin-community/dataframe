@@ -102,3 +102,31 @@ fun BenchParquetProjectedRead10k(b: ^testing.Bench) {
 		}
 	})
 }
+
+@Bench
+fun BenchDataFrameFilterByMask100k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(100000)
+	let mask: List[Bool] = []
+	var i: I64 = 0
+	for i < 100000 {
+		mask.Push(i % 4 == 0)
+		i += 1
+	}
+	b.SetBytes(100000 * 24)
+	b.Iter(() => {
+		match df.FilterByMask(mask) {
+			.Ok(out) => b.Keep(out.NumRows())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchDataFrameToCsv10k(b: ^testing.Bench) {
+	let df = MakeBenchFrame(10000)
+	b.SetBytes(10000 * 24)
+	b.Iter(() => {
+		let s = df.ToCsv()
+		b.Keep(s.Len())
+	})
+}

@@ -965,17 +965,13 @@ def Series {
 		let end = if start + len > n { n } else { start + len }
 		let srcValid = self.validity
 		let valid: List[Bool] = []
-		var i = start
-		for i < end {
-			valid.Push(srcValid[i])
-			i += 1
-		}
 		match self.dtype {
 			.Int64 => {
 				let src = self.int64Data
 				let d: List[I64] = []
-				i = start
+				var i = start
 				for i < end {
+					valid.Push(srcValid[i])
 					d.Push(src[i])
 					i += 1
 				}
@@ -984,8 +980,9 @@ def Series {
 			.Float64 => {
 				let src = self.float64Data
 				let d: List[F64] = []
-				i = start
+				var i = start
 				for i < end {
+					valid.Push(srcValid[i])
 					d.Push(src[i])
 					i += 1
 				}
@@ -994,8 +991,9 @@ def Series {
 			.Bool => {
 				let src = self.boolData
 				let d: List[Bool] = []
-				i = start
+				var i = start
 				for i < end {
+					valid.Push(srcValid[i])
 					d.Push(src[i])
 					i += 1
 				}
@@ -1004,8 +1002,9 @@ def Series {
 			.Utf8 => {
 				let src = self.utf8Data
 				let d: List[String] = []
-				i = start
+				var i = start
 				for i < end {
+					valid.Push(srcValid[i])
 					d.Push(src[i])
 					i += 1
 				}
@@ -1014,9 +1013,11 @@ def Series {
 			.Binary => {
 				let src = self.binaryData
 				let d: List[List[U8]] = []
-				i = start
+				var i = start
 				for i < end {
-					if srcValid[i] {
+					let ok = srcValid[i]
+					valid.Push(ok)
+					if ok {
 						d.Push(CloneBytes(src[i]))
 					} else {
 						d.Push([])
@@ -1116,6 +1117,90 @@ def Series {
 					} else {
 						d.Push(CloneBytes(src[idx]))
 						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromBinaryRaw(self.name, d, valid)
+			}
+		}
+	}
+
+	// Internal typed mask gather used by `DataFrame.Filter`/`DataFrame.FilterByMask` to avoid
+	// materializing an intermediate row-index list. Caller guarantees `mask.Len() == self.Len()`.
+	fun FilterMask(self, mask: List[Bool]) -> Series {
+		let srcValid = self.validity
+		let n = srcValid.Len()
+		let valid: List[Bool] = []
+		match self.dtype {
+			.Int64 => {
+				let src = self.int64Data
+				let d: List[I64] = []
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { 0 })
+					}
+					i += 1
+				}
+				SeriesFromInt64Raw(self.name, d, valid)
+			}
+			.Float64 => {
+				let src = self.float64Data
+				let d: List[F64] = []
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { 0.0 })
+					}
+					i += 1
+				}
+				SeriesFromFloat64Raw(self.name, d, valid)
+			}
+			.Bool => {
+				let src = self.boolData
+				let d: List[Bool] = []
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { false })
+					}
+					i += 1
+				}
+				SeriesFromBoolRaw(self.name, d, valid)
+			}
+			.Utf8 => {
+				let src = self.utf8Data
+				let d: List[String] = []
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { "" })
+					}
+					i += 1
+				}
+				SeriesFromUtf8Raw(self.name, d, valid)
+			}
+			.Binary => {
+				let src = self.binaryData
+				let d: List[List[U8]] = []
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						if ok {
+							d.Push(CloneBytes(src[i]))
+						} else {
+							d.Push([])
+						}
 					}
 					i += 1
 				}

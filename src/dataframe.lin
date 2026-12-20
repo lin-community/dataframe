@@ -113,6 +113,8 @@ fun TrimAscii(s: String) -> String {
 			break
 		}
 	}
+	// Fast path: avoid allocating a substring copy for already-trimmed tokens.
+	if start == 0 && end == n { return s }
 	s.Slice(start, end)
 }
 
@@ -267,6 +269,25 @@ fun TryParseBool(s: String) -> ?Bool {
 fun IsNullToken(s: String) -> Bool {
 	let t = TrimAscii(s)
 	t.Len() == 0 || t == "null" || t == "NULL" || t == "NA" || t == "NaN"
+}
+
+// Allocation-free data type identity for join key compatibility checks.
+fun SameDataType(a: DataType, b: DataType) -> Bool {
+	let ca: I64 = match a {
+		.Int64 => 0
+		.Float64 => 1
+		.Bool => 2
+		.Utf8 => 3
+		.Binary => 4
+	}
+	let cb: I64 = match b {
+		.Int64 => 0
+		.Float64 => 1
+		.Bool => 2
+		.Utf8 => 3
+		.Binary => 4
+	}
+	ca == cb
 }
 
 // --- Single-Buffer Stable Merge Sort of Row Indices ---
@@ -594,18 +615,33 @@ def DataFrame {
 		DataFrame{ columns: next; colIndex: self.colIndex; numRows: indices.Len() }
 	}
 
+	// Internal direct mask gather: copies only kept rows per column, avoiding an index-list
+	// intermediate and a second row-index indirection pass. Caller validates mask length.
+	fun FilterMaskUnchecked(self, mask: List[Bool]) -> DataFrame {
+		let next: List[Series] = []
+		var rows: I64 = 0
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			let s = self.columns[i].FilterMask(mask)
+			if i == 0 {
+				rows = s.Len()
+			}
+			next.Push(s)
+			i += 1
+		}
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: rows }
+	}
+
 	/// Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
 
 	pub fun Filter(self, pred: (DataFrame, I64) -> Bool) -> DataFrame {
-		let keep: List[I64] = []
+		let mask: List[Bool] = []
 		var r: I64 = 0
 		for r < self.numRows {
-			if pred(self, r) {
-				keep.Push(r)
-			}
+			mask.Push(pred(self, r))
 			r += 1
 		}
-		self.Take(keep)
+		self.FilterMaskUnchecked(mask)
 	}
 
 	/// Filters rows using an explicit boolean mask of length `NumRows()`.
@@ -614,15 +650,7 @@ def DataFrame {
 		if mask.Len() != self.numRows {
 			return .Err(DataFrameError.LengthMismatch("filter mask length does not match DataFrame row count"))
 		}
-		let keep: List[I64] = []
-		var r: I64 = 0
-		for r < self.numRows {
-			if mask[r] {
-				keep.Push(r)
-			}
-			r += 1
-		}
-		.Ok(self.Take(keep))
+		.Ok(self.FilterMaskUnchecked(mask))
 	}
 
 	/// Stably sorts rows by `colName` (`ascending = true` or `false`), placing nulls strictly last.
@@ -668,7 +696,7 @@ def DataFrame {
 	pub fun InnerJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
 		let lCol = try self.Column(leftKey)
 		let rCol = try right.Column(rightKey)
-		if lCol.dtype.ToString() != rCol.dtype.ToString() {
+		if !SameDataType(lCol.dtype, rCol.dtype) {
 			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
 		}
 
@@ -722,7 +750,7 @@ def DataFrame {
 	pub fun LeftJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
 		let lCol = try self.Column(leftKey)
 		let rCol = try right.Column(rightKey)
-		if lCol.dtype.ToString() != rCol.dtype.ToString() {
+		if !SameDataType(lCol.dtype, rCol.dtype) {
 			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
 		}
 
@@ -802,22 +830,29 @@ def DataFrame {
 		}
 		let ncols = self.columns.Len()
 		let widths: List[I64] = []
+		let dtypeNames: List[String] = []
+		let formattedCols: List[List[String]] = []
 		var c: I64 = 0
 		for c < ncols {
 			let col = self.columns[c]
-			var w = col.name.Len()
 			let dtStr = col.dtype.ToString()
+			dtypeNames.Push(dtStr)
+			var w = col.name.Len()
 			if dtStr.Len() > w {
 				w = dtStr.Len()
 			}
+			// Format every cell once and reuse the strings for both width sizing and rendering.
+			let cells: List[String] = []
 			var r: I64 = 0
 			for r < self.numRows {
 				let s = col.FormatValue(r)
+				cells.Push(s)
 				if s.Len() > w {
 					w = s.Len()
 				}
 				r += 1
 			}
+			formattedCols.Push(cells)
 			widths.Push(w)
 			c += 1
 		}
@@ -843,7 +878,7 @@ def DataFrame {
 		c = 0
 		for c < ncols {
 			sb.Append(" ")
-			AppendPaddedLeft(sb, self.columns[c].dtype.ToString(), widths[c])
+			AppendPaddedLeft(sb, dtypeNames[c], widths[c])
 			sb.Append(" |")
 			c += 1
 		}
@@ -858,7 +893,7 @@ def DataFrame {
 			c = 0
 			for c < ncols {
 				let col = self.columns[c]
-				let val = col.FormatValue(r)
+				let val = formattedCols[c][r]
 				let rightAlign = match col.dtype {
 					.Int64 => true
 					.Float64 => true
@@ -902,6 +937,8 @@ def DataFrame {
 			}
 			sb.Append("\n")
 		}
+		// Direct typed access via raw views avoids duplicate bounds/null checks and Binary clones.
+		let intDelimConflict = delim == b'-' || delim >= b'0' && delim <= b'9'
 		var r: I64 = 0
 		for r < self.numRows {
 			var c: I64 = 0
@@ -910,15 +947,23 @@ def DataFrame {
 					sb.AppendByte(delim)
 				}
 				let col = self.columns[c]
-				if !col.IsNull(r) {
-					let cell = match col.dtype {
-						.Binary => match col.GetBinary(r) {
-							.Some(b) => Base64Encode(b)
-							.None => ""
+				if col.validity[r] {
+					match col.dtype {
+						.Int64 => {
+							let v = col.RawInt64View()[r]
+							if intDelimConflict {
+								let tmp = StringBuilder.New()
+								tmp.AppendI64(v)
+								AppendCsvField(sb, tmp.Build(), delim)
+							} else {
+								sb.AppendI64(v)
+							}
 						}
-						_ => col.FormatValue(r)
+						.Float64 => AppendCsvField(sb, FormatF64Clean(col.RawFloat64View()[r]), delim)
+						.Bool => AppendCsvField(sb, if col.RawBoolView()[r] { "true" } else { "false" }, delim)
+						.Utf8 => AppendCsvField(sb, col.RawUtf8View()[r], delim)
+						.Binary => AppendCsvField(sb, Base64Encode(col.RawBinaryView()[r]), delim)
 					}
-					AppendCsvField(sb, cell, delim)
 				}
 				c += 1
 			}
@@ -999,36 +1044,22 @@ def DataFrame {
 				let col = self.columns[c]
 				AppendJsonString(sb, col.name)
 				sb.Append(":")
-				if col.IsNull(r) {
+				if !col.validity[r] {
 					sb.Append("null")
 				} else {
 					match col.dtype {
-						.Int64 => match col.GetInt64(r) {
-							.Some(v) => sb.AppendI64(v)
-							.None => sb.Append("null")
-						}
-						.Float64 => match col.GetFloat64(r) {
-							.Some(v) => {
-								if IsF64NaN(v) || IsF64Inf(v) {
-									sb.Append("null")
-								} else {
-									sb.Append(FormatF64Clean(v))
-								}
+						.Int64 => sb.AppendI64(col.RawInt64View()[r])
+						.Float64 => {
+							let v = col.RawFloat64View()[r]
+							if IsF64NaN(v) || IsF64Inf(v) {
+								sb.Append("null")
+							} else {
+								sb.AppendF64(v)
 							}
-							.None => sb.Append("null")
 						}
-						.Bool => match col.GetBool(r) {
-							.Some(v) => sb.Append(if v { "true" } else { "false" })
-							.None => sb.Append("null")
-						}
-						.Utf8 => match col.GetUtf8(r) {
-							.Some(v) => AppendJsonString(sb, v)
-							.None => sb.Append("null")
-						}
-						.Binary => match col.GetBinary(r) {
-							.Some(v) => AppendJsonString(sb, Base64Encode(v))
-							.None => sb.Append("null")
-						}
+						.Bool => sb.Append(if col.RawBoolView()[r] { "true" } else { "false" })
+						.Utf8 => AppendJsonString(sb, col.RawUtf8View()[r])
+						.Binary => AppendJsonString(sb, Base64Encode(col.RawBinaryView()[r]))
 					}
 				}
 				c += 1
@@ -1092,11 +1123,11 @@ fun BuildJoinedFrame(left: DataFrame, right: DataFrame, rightKey: String, leftRo
 def GroupBy {
 	/// Aggregates each group according to `specs` (`Count`, `Sum`, `Mean`, `Min`, `Max`).
 	pub fun Agg(self, specs: List[AggSpec]) -> DataFrame ! DataFrameError {
-		// Validate aggregation column names
+		// Validate aggregation column names once and resolve to Series for reuse below.
+		let aggCols: List[Series] = []
 		for sp in specs {
-			if !self.df.HasColumn(sp.column) {
-				return .Err(DataFrameError.ColumnNotFound(sp.column))
-			}
+			let srcCol = try self.df.Column(sp.column)
+			aggCols.Push(srcCol)
 		}
 
 		// Partition row indices by composite group key in first-seen order
@@ -1150,8 +1181,10 @@ def GroupBy {
 
 		let numGroups = groupBuckets.Len()
 		// Compute each aggregation spec directly from indexed buckets (no secondary map lookups or Option boxing)
+		var spIdx: I64 = 0
 		for sp in specs {
-			let srcCol = try self.df.Column(sp.column)
+			let srcCol = aggCols[spIdx]
+			spIdx += 1
 			let outName = if sp.alias.Len() > 0 { sp.alias } else { sp.column + "_" + sp.kind.ToString() }
 			let valid = srcCol.validity
 
@@ -1501,15 +1534,87 @@ fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameErro
 }
 
 fun BuildUtf8ColumnFromCsv(name: String, raw: List[String]) -> Series {
-	let vals: List[?String] = []
+	let data: List[String] = []
+	let valid: List[Bool] = []
 	for s in raw {
 		if IsNullToken(s) {
-			vals.Push(.None)
+			data.Push("")
+			valid.Push(false)
 		} else {
-			vals.Push(.Some(s))
+			data.Push(s)
+			valid.Push(true)
 		}
 	}
-	Series.FromOptUtf8(name, vals)
+	SeriesFromUtf8Raw(name, data, valid)
+}
+
+fun BuildBoolColumnFromCsv(name: String, raw: List[String]) -> Series {
+	let data: List[Bool] = []
+	let valid: List[Bool] = []
+	for s in raw {
+		if IsNullToken(s) {
+			data.Push(false)
+			valid.Push(false)
+		} else {
+			match TryParseBool(s) {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(false)
+					valid.Push(false)
+				}
+			}
+		}
+	}
+	SeriesFromBoolRaw(name, data, valid)
+}
+
+fun BuildInt64ColumnFromCsv(name: String, raw: List[String]) -> Series {
+	let data: List[I64] = []
+	let valid: List[Bool] = []
+	for s in raw {
+		if IsNullToken(s) {
+			data.Push(0)
+			valid.Push(false)
+		} else {
+			match TryParseI64(s) {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(0)
+					valid.Push(false)
+				}
+			}
+		}
+	}
+	SeriesFromInt64Raw(name, data, valid)
+}
+
+fun BuildFloat64ColumnFromCsv(name: String, raw: List[String]) -> Series {
+	let data: List[F64] = []
+	let valid: List[Bool] = []
+	for s in raw {
+		if IsNullToken(s) {
+			data.Push(0.0)
+			valid.Push(false)
+		} else {
+			match TryParseF64(s) {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(0.0)
+					valid.Push(false)
+				}
+			}
+		}
+	}
+	SeriesFromFloat64Raw(name, data, valid)
 }
 
 fun InferColumnSeries(name: String, raw: List[String]) -> Series {
@@ -1539,39 +1644,9 @@ fun InferColumnSeries(name: String, raw: List[String]) -> Series {
 	}
 
 	if nonNullCount == 0 { return BuildUtf8ColumnFromCsv(name, raw) }
-	if allBool {
-		let vals: List[?Bool] = []
-		for s in raw {
-			if IsNullToken(s) {
-				vals.Push(.None)
-			} else {
-				vals.Push(TryParseBool(s))
-			}
-		}
-		return Series.FromOptBool(name, vals)
-	}
-	if allInt {
-		let vals: List[?I64] = []
-		for s in raw {
-			if IsNullToken(s) {
-				vals.Push(.None)
-			} else {
-				vals.Push(TryParseI64(s))
-			}
-		}
-		return Series.FromOptInt64(name, vals)
-	}
-	if allFloat {
-		let vals: List[?F64] = []
-		for s in raw {
-			if IsNullToken(s) {
-				vals.Push(.None)
-			} else {
-				vals.Push(TryParseF64(s))
-			}
-		}
-		return Series.FromOptFloat64(name, vals)
-	}
+	if allBool { return BuildBoolColumnFromCsv(name, raw) }
+	if allInt { return BuildInt64ColumnFromCsv(name, raw) }
+	if allFloat { return BuildFloat64ColumnFromCsv(name, raw) }
 	BuildUtf8ColumnFromCsv(name, raw)
 }
 
@@ -1916,50 +1991,105 @@ fun ParseJsonLinesToDataFrame(input: String) -> DataFrame ! DataFrameError {
 
 		match dtype {
 			.Int64 => {
-				let vals: List[?I64] = []
+				let data: List[I64] = []
+				let valid: List[Bool] = []
 				for rm in rowMaps {
 					match rm.Get(colName) {
-						.Some(sc) => vals.Push(sc.AsInt64())
-						.None => vals.Push(.None)
+						.Some(sc) => {
+							match sc {
+								.Int64(v) => {
+									data.Push(v)
+									valid.Push(true)
+								}
+								_ => {
+									data.Push(0)
+									valid.Push(false)
+								}
+							}
+						}
+						.None => {
+							data.Push(0)
+							valid.Push(false)
+						}
 					}
 				}
-				cols.Push(Series.FromOptInt64(colName, vals))
+				cols.Push(SeriesFromInt64Raw(colName, data, valid))
 			}
 			.Float64 => {
-				let vals: List[?F64] = []
+				let data: List[F64] = []
+				let valid: List[Bool] = []
 				for rm in rowMaps {
 					match rm.Get(colName) {
-						.Some(sc) => vals.Push(sc.AsFloat64())
-						.None => vals.Push(.None)
+						.Some(sc) => {
+							match sc {
+								.Float64(v) => {
+									data.Push(v)
+									valid.Push(true)
+								}
+								.Int64(v) => {
+									data.Push(v as F64)
+									valid.Push(true)
+								}
+								_ => {
+									data.Push(0.0)
+									valid.Push(false)
+								}
+							}
+						}
+						.None => {
+							data.Push(0.0)
+							valid.Push(false)
+						}
 					}
 				}
-				cols.Push(Series.FromOptFloat64(colName, vals))
+				cols.Push(SeriesFromFloat64Raw(colName, data, valid))
 			}
 			.Bool => {
-				let vals: List[?Bool] = []
+				let data: List[Bool] = []
+				let valid: List[Bool] = []
 				for rm in rowMaps {
 					match rm.Get(colName) {
-						.Some(sc) => vals.Push(sc.AsBool())
-						.None => vals.Push(.None)
+						.Some(sc) => {
+							match sc {
+								.Bool(v) => {
+									data.Push(v)
+									valid.Push(true)
+								}
+								_ => {
+									data.Push(false)
+									valid.Push(false)
+								}
+							}
+						}
+						.None => {
+							data.Push(false)
+							valid.Push(false)
+						}
 					}
 				}
-				cols.Push(Series.FromOptBool(colName, vals))
+				cols.Push(SeriesFromBoolRaw(colName, data, valid))
 			}
 			_ => {
-				let vals: List[?String] = []
+				let data: List[String] = []
+				let valid: List[Bool] = []
 				for rm in rowMaps {
 					match rm.Get(colName) {
 						.Some(sc) => {
 							if sc.IsNull() {
-								vals.Push(.None)
+								data.Push("")
+								valid.Push(false)
 							} else {
-								vals.Push(.Some(sc.ToString()))
+								data.Push(sc.ToString())
+								valid.Push(true)
 							}
 						}
-						.None => vals.Push(.None)
+						.None => {
+							data.Push("")
+							valid.Push(false)
+						}
 					}
 				}
-				cols.Push(Series.FromOptUtf8(colName, vals))
+				cols.Push(SeriesFromUtf8Raw(colName, data, valid))
 			}
 		}
 	}

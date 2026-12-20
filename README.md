@@ -52,7 +52,7 @@ let idOnly = try dataframe.DataFrame.FromParquetWith(
 lin bench . --samples 5 --format table
 ```
 
-Benchmark cases cover 100k-row `Series.Sum`, `DataFrame.Slice`, 10k-row `GroupBy.Agg`, `SortBy`, and Snappy/column-projected Parquet decoding (`src/dataframe_bench_test.lin`).
+Benchmark cases cover 100k-row `Series.Sum`, `DataFrame.Slice`, `DataFrame.FilterByMask`, 10k-row `GroupBy.Agg`, `SortBy`, `ToCsv`, and Snappy/column-projected Parquet decoding (`src/dataframe_bench_test.lin`).
 
 ## Development
 
