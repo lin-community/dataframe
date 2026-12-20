@@ -863,11 +863,11 @@ fun ReadPageHeader(var r: ThriftReader) -> ParquetPageHeader ! DataFrameError {
 		compressedPageSize: 0 as I32
 		hasDataPageHeader: false
 		dataPageHeader: ParquetDataPageHeader{
-		numValues: 0 as I32
-		encoding: 0 as I32
-		defLevelEncoding: 0 as I32
-		repLevelEncoding: 0 as I32
-	}
+			numValues: 0 as I32
+			encoding: 0 as I32
+			defLevelEncoding: 0 as I32
+			repLevelEncoding: 0 as I32
+		}
 	}
 	r.BeginStruct()
 	for {
@@ -982,15 +982,15 @@ fun ReadColumnChunk(var r: ThriftReader) -> ParquetColumnChunk ! DataFrameError 
 		fileOffset: 0
 		hasMetaData: false
 		metaData: ParquetColumnMetaData{
-		physType: 0 as I32
-		encodings: []
-		pathInSchema: []
-		codec: 0 as I32
-		numValues: 0
-		totalUncompressedSize: 0
-		totalCompressedSize: 0
-		dataPageOffset: 0
-	}
+			physType: 0 as I32
+			encodings: []
+			pathInSchema: []
+			codec: 0 as I32
+			numValues: 0
+			totalUncompressedSize: 0
+			totalCompressedSize: 0
+			dataPageOffset: 0
+		}
 	}
 	r.BeginStruct()
 	for {
@@ -1307,11 +1307,11 @@ pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] !
 				compressedPageSize: compressedBody.Len() as I32
 				hasDataPageHeader: true
 				dataPageHeader: ParquetDataPageHeader{
-				numValues: rgRows as I32
-				encoding: PQ_ENC_PLAIN
-				defLevelEncoding: PQ_ENC_RLE
-				repLevelEncoding: PQ_ENC_RLE
-			}
+					numValues: rgRows as I32
+					encoding: PQ_ENC_PLAIN
+					defLevelEncoding: PQ_ENC_RLE
+					repLevelEncoding: PQ_ENC_RLE
+				}
 			}
 
 			var pw = ThriftWriter.New()

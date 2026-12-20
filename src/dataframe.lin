@@ -811,13 +811,7 @@ def DataFrame {
 	/// Formats this `DataFrame` as an aligned ASCII box table including column names and data types.
 
 	pub fun ToTableString(self) -> String {
-		if self.columns.Len() == 0 {
-			return """
-				+---+
-				|   |
-				+---+
-				"""
-		}
+		if self.columns.Len() == 0 { return "+---+\n|   |\n+---+" }
 		let ncols = self.columns.Len()
 		let widths: List[I64] = []
 		let dtypeNames: List[String] = []
