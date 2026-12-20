@@ -272,22 +272,12 @@ fun IsNullToken(s: String) -> Bool {
 }
 
 // Allocation-free data type identity for join key compatibility checks.
+// `DataType` is a payload-free enum, so `==` compares discriminants directly
+// across all variants (Int64/Float64/Bool/Utf8/Binary). Nullability lives on
+// `Series` validity bitmaps rather than in `DataType` and is handled by join key
+// null checks.
 fun SameDataType(a: DataType, b: DataType) -> Bool {
-	let ca: I64 = match a {
-		.Int64 => 0
-		.Float64 => 1
-		.Bool => 2
-		.Utf8 => 3
-		.Binary => 4
-	}
-	let cb: I64 = match b {
-		.Int64 => 0
-		.Float64 => 1
-		.Bool => 2
-		.Utf8 => 3
-		.Binary => 4
-	}
-	ca == cb
+	a == b
 }
 
 // --- Single-Buffer Stable Merge Sort of Row Indices ---

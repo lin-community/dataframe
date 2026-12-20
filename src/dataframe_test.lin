@@ -1988,3 +1988,67 @@ fun TestHotPathFilterFormattingAndConversion(t: ^testing.Test) {
 		.Err(_) => t.Assert(false)
 	}
 }
+
+fun DataTypeKeySeries(name: String, dtype: DataType, nullable: Bool) -> Series {
+	match dtype {
+		.Int64 => if nullable { Series.FromOptInt64(name, [.None, .Some(1)]) } else { Series.FromInt64(name, [1]) }
+		.Float64 => if nullable { Series.FromOptFloat64(name, [.None, .Some(1.0)]) } else { Series.FromFloat64(name, [1.0]) }
+		.Bool => if nullable { Series.FromOptBool(name, [.None, .Some(true)]) } else { Series.FromBool(name, [true]) }
+		.Utf8 => if nullable { Series.FromOptUtf8(name, [.None, .Some("key")]) } else { Series.FromUtf8(name, ["key"]) }
+		.Binary => if nullable {
+			let b: List[U8] = [1u8]
+			Series.FromOptBinary(name, [.None, .Some(b)])
+		} else {
+			let b: List[U8] = [1u8]
+			Series.FromBinary(name, [b])
+		}
+	}
+}
+
+@Test
+fun TestJoinKeyDataTypeCompatibilityAllVariants(t: ^testing.Test) {
+	let dtypes: List[DataType] = [.Int64, .Float64, .Bool, .Utf8, .Binary]
+	var i: I64 = 0
+	for i < dtypes.Len() {
+		var j: I64 = 0
+		for j < dtypes.Len() {
+			let same = i == j
+			let left = match DataFrame.New([DataTypeKeySeries("k", dtypes[i], true)]) {
+				.Ok(d) => d
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			let right = match DataFrame.New([DataTypeKeySeries("k", dtypes[j], i % 2 == 0)]) {
+				.Ok(d) => d
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			match left.InnerJoin(right, "k") {
+				.Ok(joined) => {
+					t.Assert(same)
+					t.Equal(joined.NumRows(), 1)
+				}
+				.Err(e) => {
+					t.Assert(!same)
+					t.Equal(e.kind.ToString(), "type mismatch")
+				}
+			}
+			match left.LeftJoin(right, "k") {
+				.Ok(joined) => {
+					t.Assert(same)
+					t.Equal(joined.NumRows(), 2)
+				}
+				.Err(e) => {
+					t.Assert(!same)
+					t.Equal(e.kind.ToString(), "type mismatch")
+				}
+			}
+			j += 1
+		}
+		i += 1
+	}
+}
