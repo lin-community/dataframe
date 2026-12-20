@@ -1138,7 +1138,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 	// PLAIN encoded non-null values
 	match col.dtype {
 		.Int64 => {
-			let raw = col.RawInt64()
+			let raw = col.RawInt64View()
 			i = 0
 			for i < rowCount {
 				let r = rowStart + i
@@ -1149,7 +1149,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 			}
 		}
 		.Float64 => {
-			let raw = col.RawFloat64()
+			let raw = col.RawFloat64View()
 			i = 0
 			for i < rowCount {
 				let r = rowStart + i
@@ -1160,7 +1160,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 			}
 		}
 		.Bool => {
-			let raw = col.RawBool()
+			let raw = col.RawBoolView()
 			var curByte: U8 = 0u8
 			var bitPos: U8 = 0u8
 			i = 0
@@ -1184,7 +1184,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 			}
 		}
 		.Utf8 => {
-			let raw = col.RawUtf8()
+			let raw = col.RawUtf8View()
 			i = 0
 			for i < rowCount {
 				let r = rowStart + i
@@ -1201,7 +1201,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 			}
 		}
 		.Binary => {
-			let raw = col.RawBinary()
+			let raw = col.RawBinaryView()
 			i = 0
 			for i < rowCount {
 				let r = rowStart + i
@@ -1504,6 +1504,19 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 
 	// Decode only projected column chunks per row group, enforcing row-group memory limit
 	let dataEndLimit = data.Len() - PARQUET_FOOTER_TRAILER_BYTES
+	if meta.numRows < 0 {
+		return .Err(DataFrameError.ParquetError("negative num_rows in Parquet file metadata"))
+	}
+	var totalRowGroupRows: I64 = 0
+	for rg in meta.rowGroups {
+		if rg.numRows < 0 {
+			return .Err(DataFrameError.ParquetError("negative num_rows in Parquet row group"))
+		}
+		totalRowGroupRows += rg.numRows
+	}
+	if totalRowGroupRows != meta.numRows {
+		return .Err(DataFrameError.ParquetError("Parquet row group row counts do not match file num_rows"))
+	}
 	for rg in meta.rowGroups {
 		if rg.columns.Len() != ncols {
 			return .Err(DataFrameError.ParquetError("row group column count does not match schema"))
@@ -1524,97 +1537,130 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 			let isOptional = !schemaElem.hasRepetition || schemaElem.repetitionType == PQ_REP_OPTIONAL
 			let codec = try ParquetCompression.FromThriftCode(cm.codec)
 			let builder = builders[selIdx]
-
-			var pagePos = cm.dataPageOffset
-			if pagePos < 4 || pagePos >= dataEndLimit {
-				return .Err(DataFrameError.ParquetError("column chunk data_page_offset out of bounds"))
+			let targetVals = cm.numValues
+			if targetVals < 0 {
+				return .Err(DataFrameError.ParquetError("negative num_values in column chunk metadata"))
+			}
+			if cm.totalCompressedSize < 0 || cm.totalUncompressedSize < 0 {
+				return .Err(DataFrameError.ParquetError("negative size in column chunk metadata"))
+			}
+			// Flat schema: each column chunk stores exactly one value per row group row.
+			if targetVals != rg.numRows {
+				return .Err(DataFrameError.ParquetError("column chunk num_values does not match row group num_rows"))
 			}
 
-			var valuesRead: I64 = 0
-			let targetVals = cm.numValues
-
-			for valuesRead < targetVals {
-				var pr = ThriftReader.NewRange(data, pagePos, dataEndLimit)
-				let pageHdr = try ReadPageHeader(var pr)
-				let bodyStart = pr.Pos()
-				let compSize = pageHdr.compressedPageSize as I64
-				let uncompSize = pageHdr.uncompressedPageSize as I64
-				if compSize < 0 || uncompSize < 0 || bodyStart + compSize > dataEndLimit {
-					return .Err(DataFrameError.ParquetError("Parquet page body exceeds file bounds"))
+			if targetVals > 0 {
+				let pageOffset = cm.dataPageOffset
+				// Bound page iteration to this column chunk (file_offset when it precedes the data pages, e.g. dictionary pages).
+				let chunkStart = if chunk.fileOffset >= 4 && chunk.fileOffset <= pageOffset { chunk.fileOffset } else { pageOffset }
+				var chunkEnd = dataEndLimit
+				if cm.totalCompressedSize > 0 {
+					if chunkStart > dataEndLimit || cm.totalCompressedSize > dataEndLimit - chunkStart {
+						return .Err(DataFrameError.ParquetError("column chunk total_compressed_size exceeds file bounds"))
+					}
+					chunkEnd = chunkStart + cm.totalCompressedSize
+				}
+				var pagePos = pageOffset
+				if pagePos < 4 || pagePos >= chunkEnd {
+					return .Err(DataFrameError.ParquetError("column chunk data_page_offset out of bounds"))
 				}
 
-				if pageHdr.pageType != PQ_PAGE_DATA {
-					// Skip non-data pages (e.g. index pages)
+				var valuesRead: I64 = 0
+				for valuesRead < targetVals {
+					if pagePos >= chunkEnd {
+						return .Err(DataFrameError.ParquetError("column chunk ended before num_values were decoded"))
+					}
+					var pr = ThriftReader.NewRange(data, pagePos, chunkEnd)
+					let pageHdr = try ReadPageHeader(var pr)
+					let bodyStart = pr.Pos()
+					let compSize = pageHdr.compressedPageSize as I64
+					let uncompSize = pageHdr.uncompressedPageSize as I64
+					if compSize < 0 || uncompSize < 0 || bodyStart + compSize > chunkEnd {
+						return .Err(DataFrameError.ParquetError("Parquet page body exceeds column chunk bounds"))
+					}
+
+					if pageHdr.pageType != PQ_PAGE_DATA {
+						// Skip non-data pages (e.g. index pages) while ensuring forward progress.
+						if bodyStart + compSize <= pagePos {
+							return .Err(DataFrameError.ParquetError("non-progressing Parquet page in column chunk"))
+						}
+						pagePos = bodyStart + compSize
+						continue
+					}
+					if !pageHdr.hasDataPageHeader {
+						return .Err(DataFrameError.ParquetError("DATA_PAGE missing DataPageHeader"))
+					}
+					let dph = pageHdr.dataPageHeader
+					if dph.encoding != PQ_ENC_PLAIN {
+						return .Err(DataFrameError.ParquetError("unsupported Parquet data page encoding (expected PLAIN)"))
+					}
+					let pageNumValues = dph.numValues as I64
+					if pageNumValues < 0 {
+						return .Err(DataFrameError.ParquetError("negative num_values in DataPageHeader"))
+					}
+					if bodyStart + compSize <= pagePos {
+						return .Err(DataFrameError.ParquetError("non-progressing Parquet page in column chunk"))
+					}
+					if pageNumValues > targetVals - valuesRead {
+						return .Err(DataFrameError.ParquetError("data page num_values exceeds column chunk num_values"))
+					}
+
+					rgDecodedBytes += uncompSize
+					if opts.maxRowGroupBytes > 0 && rgDecodedBytes > opts.maxRowGroupBytes {
+						return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
+					}
+
+					// Zero-copy view for UNCOMPRESSED pages; range decompress for SNAPPY pages
+					var pageBuf = data
+					var pageStart = bodyStart
+					var pageEnd = bodyStart + compSize
+					match codec {
+						.Uncompressed => {
+							if compSize != uncompSize {
+								return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+							}
+						}
+						.Snappy => {
+							let decomp = try SnappyDecompressRange(data, bodyStart, bodyStart + compSize)
+							if decomp.Len() != uncompSize {
+								return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+							}
+							pageBuf = decomp
+							pageStart = 0
+							pageEnd = decomp.Len()
+						}
+					}
+
+					// Decode definition levels directly into builder.validity
+					let validStart = builder.validity.Len()
+					var valOffset = pageStart
+					if isOptional {
+						if dph.defLevelEncoding != PQ_ENC_RLE {
+							return .Err(DataFrameError.ParquetError("unsupported definition level encoding (expected RLE)"))
+						}
+						if pageEnd - pageStart < 4 {
+							return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
+						}
+						let defByteLen = ReadLeU32(pageBuf, pageStart) as I64
+						if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
+							return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
+						}
+						try DecodeRleHybridBoolRangeInto(builder.validity, pageBuf, pageStart + 4, pageStart + 4 + defByteLen, pageNumValues)
+						valOffset = pageStart + 4 + defByteLen
+					} else {
+						var vi: I64 = 0
+						for vi < pageNumValues {
+							builder.validity.Push(true)
+							vi += 1
+						}
+					}
+
+					// Decode PLAIN values directly into typed builder arrays (zero Scalar boxing)
+					try DecodePlainValuesIntoBuilder(builder, pageBuf, valOffset, pageEnd, schemaElem.physType, validStart, pageNumValues)
+
+					valuesRead += pageNumValues
 					pagePos = bodyStart + compSize
-					continue
 				}
-				if !pageHdr.hasDataPageHeader {
-					return .Err(DataFrameError.ParquetError("DATA_PAGE missing DataPageHeader"))
-				}
-				let dph = pageHdr.dataPageHeader
-				if dph.encoding != PQ_ENC_PLAIN {
-					return .Err(DataFrameError.ParquetError("unsupported Parquet data page encoding (expected PLAIN)"))
-				}
-				let pageNumValues = dph.numValues as I64
-				if pageNumValues < 0 {
-					return .Err(DataFrameError.ParquetError("negative num_values in DataPageHeader"))
-				}
-
-				rgDecodedBytes += uncompSize
-				if opts.maxRowGroupBytes > 0 && rgDecodedBytes > opts.maxRowGroupBytes {
-					return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
-				}
-
-				// Zero-copy view for UNCOMPRESSED pages; range decompress for SNAPPY pages
-				var pageBuf = data
-				var pageStart = bodyStart
-				var pageEnd = bodyStart + compSize
-				match codec {
-					.Uncompressed => {
-						if compSize != uncompSize {
-							return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
-						}
-					}
-					.Snappy => {
-						let decomp = try SnappyDecompressRange(data, bodyStart, bodyStart + compSize)
-						if decomp.Len() != uncompSize {
-							return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
-						}
-						pageBuf = decomp
-						pageStart = 0
-						pageEnd = decomp.Len()
-					}
-				}
-
-				// Decode definition levels directly into builder.validity
-				let validStart = builder.validity.Len()
-				var valOffset = pageStart
-				if isOptional {
-					if dph.defLevelEncoding != PQ_ENC_RLE {
-						return .Err(DataFrameError.ParquetError("unsupported definition level encoding (expected RLE)"))
-					}
-					if pageEnd - pageStart < 4 {
-						return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
-					}
-					let defByteLen = ReadLeU32(pageBuf, pageStart) as I64
-					if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
-						return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
-					}
-					try DecodeRleHybridBoolRangeInto(builder.validity, pageBuf, pageStart + 4, pageStart + 4 + defByteLen, pageNumValues)
-					valOffset = pageStart + 4 + defByteLen
-				} else {
-					var vi: I64 = 0
-					for vi < pageNumValues {
-						builder.validity.Push(true)
-						vi += 1
-					}
-				}
-
-				// Decode PLAIN values directly into typed builder arrays (zero Scalar boxing)
-				try DecodePlainValuesIntoBuilder(builder, pageBuf, valOffset, pageEnd, schemaElem.physType, validStart, pageNumValues)
-
-				valuesRead += pageNumValues
-				pagePos = bodyStart + compSize
 			}
 			selIdx += 1
 		}

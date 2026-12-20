@@ -369,7 +369,7 @@ fun MergeSortIndices(col: Series, indices: List[I64], ascending: Bool) -> List[I
 		i += 1
 	}
 	match col.dtype {
-		.Int64 => MergeSortRangeInt64(col.validity, col.RawInt64(), indices, aux, 0, n, ascending)
+		.Int64 => MergeSortRangeInt64(col.validity, col.RawInt64View(), indices, aux, 0, n, ascending)
 		_ => MergeSortRange(col, indices, aux, 0, n, ascending)
 	}
 	indices
@@ -1185,8 +1185,8 @@ def GroupBy {
 						.Float64 => true
 						_ => false
 					}
-					let rawI = srcCol.RawInt64()
-					let rawF = srcCol.RawFloat64()
+					let rawI = srcCol.RawInt64View()
+					let rawF = srcCol.RawFloat64View()
 					var gi: I64 = 0
 					for gi < numGroups {
 						if !isInt && !isFlt {
@@ -1223,8 +1223,8 @@ def GroupBy {
 						.Float64 => true
 						_ => false
 					}
-					let rawI = srcCol.RawInt64()
-					let rawF = srcCol.RawFloat64()
+					let rawI = srcCol.RawInt64View()
+					let rawF = srcCol.RawFloat64View()
 					var gi: I64 = 0
 					for gi < numGroups {
 						if !isInt && !isFlt {
@@ -1266,8 +1266,8 @@ def GroupBy {
 						.Float64 => true
 						_ => false
 					}
-					let rawI = srcCol.RawInt64()
-					let rawF = srcCol.RawFloat64()
+					let rawI = srcCol.RawInt64View()
+					let rawF = srcCol.RawFloat64View()
 					var gi: I64 = 0
 					for gi < numGroups {
 						if !isInt && !isFlt {
@@ -1307,8 +1307,8 @@ def GroupBy {
 						.Float64 => true
 						_ => false
 					}
-					let rawI = srcCol.RawInt64()
-					let rawF = srcCol.RawFloat64()
+					let rawI = srcCol.RawInt64View()
+					let rawF = srcCol.RawFloat64View()
 					var gi: I64 = 0
 					for gi < numGroups {
 						if !isInt && !isFlt {
@@ -1662,7 +1662,23 @@ def NdJsonParser {
 					}
 					let cp = try ParseHex4(self.src.Slice(self.pos, self.pos + 4))
 					self.pos += 4
-					AppendUtf8CodePoint(sb, cp)
+					if cp >= 0xD800 && cp <= 0xDBFF {
+						// High surrogate must be followed by a \uXXXX low surrogate; combine to a Unicode scalar.
+						if self.pos + 6 > self.src.Len() || self.src.ByteAt(self.pos) != b'\\' || self.src.ByteAt(self.pos + 1) != b'u' {
+							return .Err(DataFrameError.ParseError("ndjson: unpaired UTF-16 high surrogate in \\u escape"))
+						}
+						let low = try ParseHex4(self.src.Slice(self.pos + 2, self.pos + 6))
+						if low < 0xDC00 || low > 0xDFFF {
+							return .Err(DataFrameError.ParseError("ndjson: invalid UTF-16 low surrogate in \\u escape"))
+						}
+						self.pos += 6
+						let combined = 0x10000 + (cp - 0xD800 << 10) + (low - 0xDC00)
+						AppendUtf8CodePoint(sb, combined)
+					} else if cp >= 0xDC00 && cp <= 0xDFFF {
+						return .Err(DataFrameError.ParseError("ndjson: unpaired UTF-16 low surrogate in \\u escape"))
+					} else {
+						AppendUtf8CodePoint(sb, cp)
+					}
 				} else {
 					return .Err(DataFrameError.ParseError("ndjson: unknown escape sequence"))
 				}
@@ -1800,13 +1816,23 @@ fun ParseHex4(s: String) -> I64 ! DataFrameError {
 }
 
 fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
-	if cp < 0x80 {
+	if cp < 0 || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+		// Defensive fallback: never emit invalid UTF-8 (surrogates / out-of-range scalar).
+		sb.AppendByte(0xEFu8)
+		sb.AppendByte(0xBFu8)
+		sb.AppendByte(0xBDu8)
+	} else if cp < 0x80 {
 		sb.AppendByte(cp as U8)
 	} else if cp < 0x800 {
 		sb.AppendByte((0xC0 | cp >> 6) as U8)
 		sb.AppendByte((0x80 | cp & 0x3F) as U8)
-	} else {
+	} else if cp < 0x10000 {
 		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
 		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
 		sb.AppendByte((0x80 | cp & 0x3F) as U8)
 	}

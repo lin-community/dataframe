@@ -1421,34 +1421,90 @@ def Series {
 		sb.Build()
 	}
 
-	/// Returns raw underlying `Int64` storage (valid where `validity[i] == true`).
-
-	pub fun RawInt64(self) -> List[I64] {
+	// Internal zero-copy storage views for trusted package-internal hot paths.
+	fun RawInt64View(self) -> List[I64] {
 		self.int64Data
 	}
 
-	/// Returns raw underlying `Float64` storage (valid where `validity[i] == true`).
-
-	pub fun RawFloat64(self) -> List[F64] {
+	fun RawFloat64View(self) -> List[F64] {
 		self.float64Data
 	}
 
-	/// Returns raw underlying `Bool` storage (valid where `validity[i] == true`).
-
-	pub fun RawBool(self) -> List[Bool] {
+	fun RawBoolView(self) -> List[Bool] {
 		self.boolData
 	}
 
-	/// Returns raw underlying `Utf8` storage (valid where `validity[i] == true`).
-
-	pub fun RawUtf8(self) -> List[String] {
+	fun RawUtf8View(self) -> List[String] {
 		self.utf8Data
 	}
 
-	/// Returns raw underlying `Binary` storage (valid where `validity[i] == true`).
+	fun RawBinaryView(self) -> List[List[U8]] {
+		self.binaryData
+	}
+
+	/// Returns a defensive copy of the underlying `Int64` storage (valid where `validity[i] == true`).
+
+	pub fun RawInt64(self) -> List[I64] {
+		let src = self.int64Data
+		let out: List[I64] = []
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a defensive copy of the underlying `Float64` storage (valid where `validity[i] == true`).
+
+	pub fun RawFloat64(self) -> List[F64] {
+		let src = self.float64Data
+		let out: List[F64] = []
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a defensive copy of the underlying `Bool` storage (valid where `validity[i] == true`).
+
+	pub fun RawBool(self) -> List[Bool] {
+		let src = self.boolData
+		let out: List[Bool] = []
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a defensive copy of the underlying `Utf8` storage (valid where `validity[i] == true`).
+
+	pub fun RawUtf8(self) -> List[String] {
+		let src = self.utf8Data
+		let out: List[String] = []
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a defensive copy of the underlying `Binary` storage (valid where `validity[i] == true`).
 
 	pub fun RawBinary(self) -> List[List[U8]] {
-		self.binaryData
+		let src = self.binaryData
+		let out: List[List[U8]] = []
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(CloneBytes(src[i]))
+			i += 1
+		}
+		out
 	}
 
 	// Internal 2-pass summary stats `[count, nulls, mean, std, min, max]` for `DataFrame.Describe`.
