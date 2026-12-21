@@ -273,6 +273,14 @@ pub fun Base64Encode(data: List[U8]) -> String {
 	sb.Build()
 }
 
+fun AppendTaggedKey(sb: StringBuilder, tag: String, canonical: String) {
+	sb.Append(tag)
+	sb.AppendI64(canonical.Len())
+	sb.Append(":")
+	sb.Append(canonical)
+	sb.Append(";")
+}
+
 /// Columnar typed array with an explicit per-element validity bitmap (`true` = valid, `false` = null).
 pub struct Series {
 	pub name: String
@@ -1490,19 +1498,41 @@ def Series {
 		}
 	}
 
-	/// Returns a canonical key string for row `idx` (used by `GroupBy` and joins).
+	// Appends a collision-free canonical key fragment for row `idx`:
+	// `N;` for null, otherwise `<tag><canonicalByteLen>:<canonical>;`.
+	// Length prefixes make concatenated composite keys self-delimiting even when
+	// string values contain delimiters, semicolons, or the literal "null".
+	fun AppendKeyString(self, idx: I64, sb: StringBuilder) {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			sb.Append("N;")
+			return
+		}
+		match self.dtype {
+			.Int64 => {
+				let canon = StringBuilder.New()
+				canon.AppendI64(self.int64Data[idx])
+				AppendTaggedKey(sb, "VI", canon.Build())
+			}
+			.Float64 => {
+				let canon = StringBuilder.New()
+				canon.AppendU64(F64ToBits(self.float64Data[idx]))
+				AppendTaggedKey(sb, "VF", canon.Build())
+			}
+			.Bool => {
+				let canon = StringBuilder.New()
+				canon.Append(if self.boolData[idx] { "1" } else { "0" })
+				AppendTaggedKey(sb, "VB", canon.Build())
+			}
+			.Utf8 => AppendTaggedKey(sb, "VU", self.utf8Data[idx])
+			.Binary => AppendTaggedKey(sb, "VX", BytesToHex(self.binaryData[idx]))
+		}
+	}
+
+	/// Returns a collision-free canonical key string for row `idx` (used by `GroupBy` and joins).
 
 	pub fun KeyString(self, idx: I64) -> String {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return "\0NULL" }
 		let sb = StringBuilder.New()
-		sb.Append("V:")
-		match self.dtype {
-			.Int64 => sb.AppendI64(self.int64Data[idx])
-			.Float64 => sb.AppendU64(F64ToBits(self.float64Data[idx]))
-			.Bool => sb.Append(if self.boolData[idx] { "1" } else { "0" })
-			.Utf8 => sb.Append(self.utf8Data[idx])
-			.Binary => sb.Append(BytesToHex(self.binaryData[idx]))
-		}
+		self.AppendKeyString(idx, sb)
 		sb.Build()
 	}
 

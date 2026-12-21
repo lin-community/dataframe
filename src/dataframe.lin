@@ -1134,10 +1134,7 @@ def GroupBy {
 				let kb = StringBuilder.New()
 				var ki: I64 = 0
 				for ki < keySeries.Len() {
-					if ki > 0 {
-						kb.Append("\x1F")
-					}
-					kb.Append(keySeries[ki].KeyString(r))
+					keySeries[ki].AppendKeyString(r, kb)
 					ki += 1
 				}
 				kb.Build()
