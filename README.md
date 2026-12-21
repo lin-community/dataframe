@@ -63,6 +63,10 @@ lin test --no-cache .
 lin bench . --samples 5
 ```
 
+## Known Limitations
+
+- **Parquet encoding & compression**: the reader supports only PLAIN-encoded data pages with UNCOMPRESSED or SNAPPY compression; dictionary-encoded data pages (the default output of pyarrow/pandas) cannot be read.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
