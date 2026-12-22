@@ -113,8 +113,8 @@ def ThriftWriter {
 
 	pub fun EndStruct(var self) {
 		self.buf.Push(THRIFT_STOP)
-		if self.lastFieldStack.Len() > 0 {
-			self.lastFieldId = self.lastFieldStack.Pop()
+		if let .Some(prev) = self.lastFieldStack.Pop() {
+			self.lastFieldId = prev
 		} else {
 			self.lastFieldId = 0 as I16
 		}
@@ -318,8 +318,8 @@ def ThriftReader {
 	}
 
 	pub fun EndStruct(var self) {
-		if self.lastFieldStack.Len() > 0 {
-			self.lastFieldId = self.lastFieldStack.Pop()
+		if let .Some(prev) = self.lastFieldStack.Pop() {
+			self.lastFieldId = prev
 		} else {
 			self.lastFieldId = 0 as I16
 		}
