@@ -1,5 +1,7 @@
 //! Pure-Lin Apache Thrift Compact Protocol (`TCompactProtocol`) encoder and decoder.
 
+import core.bits
+
 pub const THRIFT_STOP: U8 = 0u8
 pub const THRIFT_BOOL_TRUE: U8 = 1u8
 pub const THRIFT_BOOL_FALSE: U8 = 2u8
@@ -113,10 +115,13 @@ def ThriftWriter {
 
 	pub fun EndStruct(var self) {
 		self.buf.Push(THRIFT_STOP)
-		if self.lastFieldStack.Len() > 0 {
-			self.lastFieldId = self.lastFieldStack.Pop()
-		} else {
-			self.lastFieldId = 0 as I16
+		match self.lastFieldStack.Pop() {
+			.Some(prev) => {
+				self.lastFieldId = prev
+			}
+			.None => {
+				self.lastFieldId = 0 as I16
+			}
 		}
 	}
 
@@ -318,10 +323,13 @@ def ThriftReader {
 	}
 
 	pub fun EndStruct(var self) {
-		if self.lastFieldStack.Len() > 0 {
-			self.lastFieldId = self.lastFieldStack.Pop()
-		} else {
-			self.lastFieldId = 0 as I16
+		match self.lastFieldStack.Pop() {
+			.Some(prev) => {
+				self.lastFieldId = prev
+			}
+			.None => {
+				self.lastFieldId = 0 as I16
+			}
 		}
 	}
 
@@ -369,12 +377,12 @@ def ThriftReader {
 	}
 
 	pub fun ReadDouble(var self) -> F64 ! DataFrameError {
-		if self.pos + 8 > self.end {
-			return .Err(DataFrameError.ThriftError("unexpected EOF reading double"))
+		let raw = match bits.ReadU64LE(self.data.AsSlice(), self.pos) {
+			.Some(v) => v
+			.None => return .Err(DataFrameError.ThriftError("unexpected EOF reading double"))
 		}
-		let bits = ReadLeU64(self.data, self.pos)
 		self.pos += 8
-		.Ok(F64FromBits(bits))
+		.Ok(F64FromBits(raw))
 	}
 
 	pub fun ReadBinary(var self) -> List[U8] ! DataFrameError {
@@ -383,8 +391,8 @@ def ThriftReader {
 		if len < 0 || self.pos + len > self.end {
 			return .Err(DataFrameError.ThriftError("binary field exceeds buffer bounds"))
 		}
-		let out: List[U8] = []
-		AppendBytesRange(out, self.data, self.pos, len)
+		let out = List[U8].WithCapacity(len)
+		out.AppendSlice(self.data.AsSlice()[self.pos..self.pos + len])
 		self.pos += len
 		.Ok(out)
 	}
@@ -395,14 +403,9 @@ def ThriftReader {
 		if len < 0 || self.pos + len > self.end {
 			return .Err(DataFrameError.ThriftError("string field exceeds buffer bounds"))
 		}
-		let sb = StringBuilder.New()
-		var i: I64 = 0
-		for i < len {
-			sb.AppendByte(self.data[self.pos + i])
-			i += 1
-		}
+		let s = String.FromBytes(self.data.AsSlice()[self.pos..self.pos + len])
 		self.pos += len
-		.Ok(sb.Build())
+		.Ok(s)
 	}
 
 	pub fun ReadListHeader(var self) -> ThriftListHeader ! DataFrameError {

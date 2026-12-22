@@ -398,7 +398,7 @@ def DataFrame {
 		if columns.Len() == 0 { return .Ok(DataFrame.Empty()) }
 		let expectedRows = columns[0].Len()
 		let colIndex: Map[String, I64] = [:]
-		let copy: List[Series] = []
+		let copy = List[Series].WithCapacity(columns.Len())
 		var i: I64 = 0
 		for i < columns.Len() {
 			let col = columns[i]
@@ -433,7 +433,7 @@ def DataFrame {
 	/// Returns the list of column names in schema order.
 
 	pub fun ColumnNames(self) -> List[String] {
-		let out: List[String] = []
+		let out = List[String].WithCapacity(self.columns.Len())
 		for col in self.columns {
 			out.Push(col.name)
 		}
@@ -467,7 +467,7 @@ def DataFrame {
 	/// Returns all `Series` in column order.
 
 	pub fun Columns(self) -> List[Series] {
-		let out: List[Series] = []
+		let out = List[Series].WithCapacity(self.columns.Len())
 		for c in self.columns {
 			out.Push(c)
 		}
@@ -491,7 +491,7 @@ def DataFrame {
 	/// Selects a subset of columns in the requested order.
 
 	pub fun Select(self, names: List[String]) -> DataFrame ! DataFrameError {
-		let selected: List[Series] = []
+		let selected = List[Series].WithCapacity(names.Len())
 		for name in names {
 			let col = try self.Column(name)
 			selected.Push(col)
@@ -507,7 +507,7 @@ def DataFrame {
 			if !self.HasColumn(name) { return .Err(DataFrameError.ColumnNotFound(name)) }
 			dropSet.Set(name, true)
 		}
-		let kept: List[Series] = []
+		let kept = List[Series].WithCapacity(self.columns.Len())
 		for col in self.columns {
 			if !dropSet.Has(col.name) {
 				kept.Push(col)
@@ -528,7 +528,7 @@ def DataFrame {
 		if oldName != newName && self.HasColumn(newName) {
 			return .Err(DataFrameError.DuplicateColumn(newName))
 		}
-		let next: List[Series] = []
+		let next = List[Series].WithCapacity(self.columns.Len())
 		for col in self.columns {
 			if col.name == oldName {
 				next.Push(col.Rename(newName))
@@ -548,7 +548,7 @@ def DataFrame {
 		if self.columns.Len() > 0 && series.Len() != self.numRows {
 			return .Err(DataFrameError.LengthMismatch("new column length does not match DataFrame row count"))
 		}
-		let next: List[Series] = []
+		let next = List[Series].WithCapacity(self.columns.Len() + 1)
 		var replaced = false
 		for col in self.columns {
 			if col.name == series.name {
@@ -581,7 +581,7 @@ def DataFrame {
 	/// Returns rows `[offset, offset + length)`.
 
 	pub fun Slice(self, offset: I64, length: I64) -> DataFrame {
-		let next: List[Series] = []
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
 		var rows: I64 = 0
 		var i: I64 = 0
 		for i < self.columns.Len() {
@@ -598,7 +598,7 @@ def DataFrame {
 	/// Gathers rows by index list.
 
 	pub fun Take(self, indices: List[I64]) -> DataFrame {
-		let next: List[Series] = []
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
 		for col in self.columns {
 			next.Push(col.Take(indices))
 		}
@@ -608,11 +608,19 @@ def DataFrame {
 	// Internal direct mask gather: copies only kept rows per column, avoiding an index-list
 	// intermediate and a second row-index indirection pass. Caller validates mask length.
 	fun FilterMaskUnchecked(self, mask: List[Bool]) -> DataFrame {
-		let next: List[Series] = []
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
+		var kept: I64 = 0
+		var m: I64 = 0
+		for m < mask.Len() {
+			if mask[m] {
+				kept += 1
+			}
+			m += 1
+		}
 		var rows: I64 = 0
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			let s = self.columns[i].FilterMask(mask)
+			let s = self.columns[i].FilterMask(mask, kept)
 			if i == 0 {
 				rows = s.Len()
 			}
@@ -625,7 +633,7 @@ def DataFrame {
 	/// Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
 
 	pub fun Filter(self, pred: (DataFrame, I64) -> Bool) -> DataFrame {
-		let mask: List[Bool] = []
+		let mask = List[Bool].WithCapacity(self.numRows)
 		var r: I64 = 0
 		for r < self.numRows {
 			mask.Push(pred(self, r))
@@ -664,7 +672,7 @@ def DataFrame {
 			return .Err(DataFrameError.InvalidArgument("GroupBy requires at least one key column"))
 		}
 		let seen: Map[String, Bool] = [:]
-		let copy: List[String] = []
+		let copy = List[String].WithCapacity(keys.Len())
 		for k in keys {
 			if !self.HasColumn(k) { return .Err(DataFrameError.ColumnNotFound(k)) }
 			if seen.Has(k) { return .Err(DataFrameError.DuplicateColumn(k)) }
@@ -943,7 +951,18 @@ def DataFrame {
 								sb.AppendI64(v)
 							}
 						}
-						.Float64 => AppendCsvField(sb, FormatF64Clean(col.RawFloat64View()[r]), delim)
+						.Float64 => {
+							let v = col.RawFloat64View()[r]
+							if FloatDelimConflict(delim) {
+								AppendCsvField(sb, FormatF64Clean(v), delim)
+							} else if IsF64NaN(v) {
+								sb.Append("NaN")
+							} else if IsF64Inf(v) {
+								sb.Append(if v < 0.0 { "-Inf" } else { "Inf" })
+							} else {
+								sb.AppendF64(v)
+							}
+						}
 						.Bool => AppendCsvField(sb, if col.RawBoolView()[r] { "true" } else { "false" }, delim)
 						.Utf8 => AppendCsvField(sb, col.RawUtf8View()[r], delim)
 						.Binary => AppendCsvField(sb, Base64Encode(col.RawBinaryView()[r]), delim)
@@ -1108,14 +1127,14 @@ def GroupBy {
 	/// Aggregates each group according to `specs` (`Count`, `Sum`, `Mean`, `Min`, `Max`).
 	pub fun Agg(self, specs: List[AggSpec]) -> DataFrame ! DataFrameError {
 		// Validate aggregation column names once and resolve to Series for reuse below.
-		let aggCols: List[Series] = []
+		let aggCols = List[Series].WithCapacity(specs.Len())
 		for sp in specs {
 			let srcCol = try self.df.Column(sp.column)
 			aggCols.Push(srcCol)
 		}
 
 		// Partition row indices by composite group key in first-seen order
-		let keySeries: List[Series] = []
+		let keySeries = List[Series].WithCapacity(self.keyCols.Len())
 		for kname in self.keyCols {
 			let ks = try self.df.Column(kname)
 			keySeries.Push(ks)
@@ -1155,7 +1174,7 @@ def GroupBy {
 		}
 
 		// Build output key columns
-		let outCols: List[Series] = []
+		let outCols = List[Series].WithCapacity(keySeries.Len() + specs.Len())
 		for ks in keySeries {
 			outCols.Push(ks.Take(groupRepRow))
 		}
@@ -1171,7 +1190,7 @@ def GroupBy {
 
 			match sp.kind {
 				.Count => {
-					let counts: List[I64] = []
+					let counts = List[I64].WithCapacity(numGroups)
 					var gi: I64 = 0
 					for gi < numGroups {
 						let rows = groupBuckets[gi]
@@ -1189,8 +1208,8 @@ def GroupBy {
 					outCols.Push(SeriesFromInt64Raw(outName, counts, MakeAllValid(numGroups)))
 				}
 				.Sum => {
-					let data: List[F64] = []
-					let outValid: List[Bool] = []
+					let data = List[F64].WithCapacity(numGroups)
+					let outValid = List[Bool].WithCapacity(numGroups)
 					let isInt = match srcCol.dtype {
 						.Int64 => true
 						_ => false
@@ -1227,8 +1246,8 @@ def GroupBy {
 					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
 				}
 				.Mean => {
-					let data: List[F64] = []
-					let outValid: List[Bool] = []
+					let data = List[F64].WithCapacity(numGroups)
+					let outValid = List[Bool].WithCapacity(numGroups)
 					let isInt = match srcCol.dtype {
 						.Int64 => true
 						_ => false
@@ -1270,8 +1289,8 @@ def GroupBy {
 					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
 				}
 				.Min => {
-					let data: List[F64] = []
-					let outValid: List[Bool] = []
+					let data = List[F64].WithCapacity(numGroups)
+					let outValid = List[Bool].WithCapacity(numGroups)
 					let isInt = match srcCol.dtype {
 						.Int64 => true
 						_ => false
@@ -1311,8 +1330,8 @@ def GroupBy {
 					outCols.Push(SeriesFromFloat64Raw(outName, data, outValid))
 				}
 				.Max => {
-					let data: List[F64] = []
-					let outValid: List[Bool] = []
+					let data = List[F64].WithCapacity(numGroups)
+					let outValid = List[Bool].WithCapacity(numGroups)
 					let isInt = match srcCol.dtype {
 						.Int64 => true
 						_ => false
@@ -1393,6 +1412,11 @@ fun AppendPaddedRight(sb: StringBuilder, text: String, width: I64) {
 }
 
 // --- Built-In RFC 4180 CSV Codec ---
+
+// Characters that may appear in a formatted float; other delimiters never force CSV quoting.
+fun FloatDelimConflict(delim: U8) -> Bool {
+	delim == b'-' || delim == b'+' || delim == b'.' || delim == b'e' || delim == b'E' || delim == b'N' || delim == b'a' || delim == b'I' || delim == b'n' || delim == b'f' || delim >= b'0' && delim <= b'9'
+}
 
 fun AppendCsvField(sb: StringBuilder, val: String, delim: U8) {
 	var needsQuote = false
@@ -1632,6 +1656,14 @@ fun InferColumnSeries(name: String, raw: List[String]) -> Series {
 }
 
 // --- Built-In NDJSON Codec ---
+
+fun HexNibble(n: U8) -> U8 {
+	if n < 10u8 {
+		b'0' + n
+	} else {
+		b'a' + (n - 10u8)
+	}
+}
 
 fun AppendJsonString(sb: StringBuilder, s: String) {
 	sb.AppendByte(b'"')

@@ -1,5 +1,7 @@
 //! Pure-Lin Snappy block codec, Parquet RLE/Bit-Packing Hybrid codec, and Apache Parquet reader/writer.
 
+import core.bits
+
 /// Parquet compression codec identifiers (`CompressionCodec` in `parquet.thrift`).
 pub enum ParquetCompression {
 	Uncompressed
@@ -270,8 +272,12 @@ fun SnappyEmitCopy(out: List[U8], offset: I64, length: I64) {
 	}
 }
 
+@NoGC
 fun SnappyHash4(src: List[U8], pos: I64) -> I64 {
-	let v = ReadLeU32(src, pos)
+	let v = match bits.ReadU32LE(src.AsSlice(), pos) {
+		.Some(x) => x
+		.None => panic "SnappyHash4 hash window out of bounds"
+	}
 	let h = v * SNAPPY_HASH_MULT >> SNAPPY_HASH_SHIFT
 	(h & SNAPPY_HASH_MASK) as I64
 }
@@ -415,7 +421,10 @@ fun SnappyDecompressRangeWithLimit(src: List[U8], start: I64, end: I64, maxUncom
 				return .Err(DataFrameError.SnappyError("truncated Snappy copy-2 offset"))
 			}
 			let copyLen = (tag >> 2u8) as I64 + 1
-			let offset = ReadLeU16(src, pos) as I64
+			let offset = match bits.ReadU16LE(src.AsSlice(), pos) {
+				.Some(v) => v as I64
+				.None => return .Err(DataFrameError.SnappyError("truncated Snappy copy-2 offset"))
+			}
 			pos += 2
 			if offset <= 0 || offset > out.Len() {
 				return .Err(DataFrameError.SnappyError("invalid Snappy copy-2 offset"))
@@ -435,7 +444,10 @@ fun SnappyDecompressRangeWithLimit(src: List[U8], start: I64, end: I64, maxUncom
 				return .Err(DataFrameError.SnappyError("truncated Snappy copy-4 offset"))
 			}
 			let copyLen = (tag >> 2u8) as I64 + 1
-			let offset = ReadLeU32(src, pos) as I64
+			let offset = match bits.ReadU32LE(src.AsSlice(), pos) {
+				.Some(v) => v as I64
+				.None => return .Err(DataFrameError.SnappyError("truncated Snappy copy-4 offset"))
+			}
 			pos += 4
 			if offset <= 0 || offset > out.Len() {
 				return .Err(DataFrameError.SnappyError("invalid Snappy copy-4 offset"))
@@ -1410,7 +1422,10 @@ pub fun ReadParquetMetaData(data: List[U8]) -> ParquetFileMetaData ! DataFrameEr
 	if !CheckMagicPar1(data, data.Len() - 4) {
 		return .Err(DataFrameError.ParquetError("invalid Parquet footer magic (expected PAR1)"))
 	}
-	let footerLen = ReadLeU32(data, data.Len() - PARQUET_FOOTER_TRAILER_BYTES) as I64
+	let footerLen = match bits.ReadU32LE(data.AsSlice(), data.Len() - PARQUET_FOOTER_TRAILER_BYTES) {
+		.Some(v) => v as I64
+		.None => return .Err(DataFrameError.ParquetError("invalid Parquet footer length"))
+	}
 	if footerLen <= 0 || footerLen > data.Len() - PARQUET_MIN_FILE_BYTES {
 		return .Err(DataFrameError.ParquetError("invalid Parquet footer length"))
 	}
@@ -1676,7 +1691,10 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 						if pageEnd - pageStart < 4 {
 							return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
 						}
-						let defByteLen = ReadLeU32(pageBuf, pageStart) as I64
+						let defByteLen = match bits.ReadU32LE(pageBuf.AsSlice(), pageStart) {
+							.Some(v) => v as I64
+							.None => return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
+						}
 						if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
 							return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
 						}
@@ -1745,7 +1763,10 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 				if pos + 4 > endPos {
 					return .Err(DataFrameError.ParquetError("truncated PLAIN INT32 data"))
 				}
-				let v = ReadLeU32(pageBytes, pos) as I32 as I64
+				let v = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I32 as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN INT32 data"))
+				}
 				pos += 4
 				out.Push(v)
 			}
@@ -1764,7 +1785,10 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 				if pos + 8 > endPos {
 					return .Err(DataFrameError.ParquetError("truncated PLAIN INT64 data"))
 				}
-				let v = ReadLeU64(pageBytes, pos) as I64
+				let v = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN INT64 data"))
+				}
 				pos += 8
 				out.Push(v)
 			}
@@ -1783,7 +1807,10 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 				if pos + 4 > endPos {
 					return .Err(DataFrameError.ParquetError("truncated PLAIN FLOAT data"))
 				}
-				let f = F32FromBits(ReadLeU32(pageBytes, pos))
+				let f = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => F32FromBits(raw)
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN FLOAT data"))
+				}
 				pos += 4
 				out.Push(f as F64)
 			}
@@ -1802,7 +1829,10 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 				if pos + 8 > endPos {
 					return .Err(DataFrameError.ParquetError("truncated PLAIN DOUBLE data"))
 				}
-				let d = F64FromBits(ReadLeU64(pageBytes, pos))
+				let d = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => F64FromBits(raw)
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN DOUBLE data"))
+				}
 				pos += 8
 				out.Push(d)
 			}
@@ -1826,18 +1856,15 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 					if pos + 4 > endPos {
 						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
 					}
-					let blen = ReadLeU32(pageBytes, pos) as I64
+					let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+						.Some(raw) => raw as I64
+						.None => return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
 					pos += 4
 					if blen < 0 || pos + blen > endPos {
 						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY payload"))
 					}
-					let sb = StringBuilder.New()
-					var bi: I64 = 0
-					for bi < blen {
-						sb.AppendByte(pageBytes[pos + bi])
-						bi += 1
-					}
-					out.Push(sb.Build())
+					out.Push(String.FromBytes(pageBytes.AsSlice()[pos..pos + blen]))
 					pos += blen
 				}
 				i += 1
@@ -1852,13 +1879,16 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 					if pos + 4 > endPos {
 						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
 					}
-					let blen = ReadLeU32(pageBytes, pos) as I64
+					let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+						.Some(raw) => raw as I64
+						.None => return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
 					pos += 4
 					if blen < 0 || pos + blen > endPos {
 						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY payload"))
 					}
-					let bytes: List[U8] = []
-					AppendBytesRange(bytes, pageBytes, pos, blen)
+					let bytes = List[U8].WithCapacity(blen)
+					bytes.AppendSlice(pageBytes.AsSlice()[pos..pos + blen])
 					out.Push(bytes)
 					pos += blen
 				}

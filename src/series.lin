@@ -2,6 +2,7 @@
 
 import core.math
 import core.mem
+import std.encoding
 
 /// Supported columnar physical/logical data types for `Series`.
 pub enum DataType {
@@ -165,22 +166,12 @@ pub fun IsF64Inf(v: F64) -> Bool {
 }
 
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
-	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] { return false }
-		i += 1
-	}
-	true
+	a.AsSlice() == b.AsSlice()
 }
 
 pub fun CloneBytes(src: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < src.Len() {
-		out.Push(src[i])
-		i += 1
-	}
+	let out = List[U8].WithCapacity(src.Len())
+	out.AppendSlice(src.AsSlice())
 	out
 }
 
@@ -212,24 +203,8 @@ pub fun CompareStrings(a: String, b: String) -> I64 {
 	0
 }
 
-fun HexNibble(n: U8) -> U8 {
-	if n < 10u8 {
-		b'0' + n
-	} else {
-		b'a' + (n - 10u8)
-	}
-}
-
 pub fun BytesToHex(data: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < data.Len() {
-		let b = data[i]
-		sb.AppendByte(HexNibble(b >> 4u8 & 0x0Fu8))
-		sb.AppendByte(HexNibble(b & 0x0Fu8))
-		i += 1
-	}
-	sb.Build()
+	encoding.HexEncode(data.AsSlice())
 }
 
 pub fun FormatF64Clean(v: F64) -> String {
@@ -245,32 +220,17 @@ pub fun FormatF64Clean(v: F64) -> String {
 
 /// Base64 encodes binary bytes into a standard RFC 4648 string.
 pub fun Base64Encode(data: List[U8]) -> String {
-	let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	let n = data.Len()
-	for i < n {
-		let b0 = data[i] as U32
-		let has1 = i + 1 < n
-		let has2 = i + 2 < n
-		let b1 = if has1 { data[i + 1] as U32 } else { 0u32 }
-		let b2 = if has2 { data[i + 2] as U32 } else { 0u32 }
-		let triple = b0 << 16u32 | b1 << 8u32 | b2
-		sb.AppendByte(alphabet.ByteAt((triple >> 18u32 & 0x3Fu32) as I64))
-		sb.AppendByte(alphabet.ByteAt((triple >> 12u32 & 0x3Fu32) as I64))
-		if has1 {
-			sb.AppendByte(alphabet.ByteAt((triple >> 6u32 & 0x3Fu32) as I64))
-		} else {
-			sb.AppendByte(b'=')
-		}
-		if has2 {
-			sb.AppendByte(alphabet.ByteAt((triple & 0x3Fu32) as I64))
-		} else {
-			sb.AppendByte(b'=')
-		}
-		i += 3
+	encoding.Base64Encode(data.AsSlice())
+}
+
+fun DecimalDigitsU64(v: U64) -> I64 {
+	var n: I64 = 1
+	var t = v
+	for t >= 10u64 {
+		t = t / 10u64
+		n += 1
 	}
-	sb.Build()
+	n
 }
 
 fun AppendTaggedKey(sb: StringBuilder, tag: String, canonical: String) {
@@ -294,7 +254,7 @@ pub struct Series {
 }
 
 fun MakeAllValid(n: I64) -> List[Bool] {
-	let out: List[Bool] = []
+	let out = List[Bool].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		out.Push(true)
@@ -387,10 +347,8 @@ def Series {
 	/// Creates a non-null `Int64` `Series`.
 
 	pub fun FromInt64(name: String, values: List[I64]) -> Series {
-		let copy: List[I64] = []
-		for v in values {
-			copy.Push(v)
-		}
+		let copy = List[I64].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
 		Series{
 			name: name
 			dtype: .Int64
@@ -406,8 +364,8 @@ def Series {
 	/// Creates a nullable `Int64` `Series` from optional values.
 
 	pub fun FromOptInt64(name: String, values: List[?I64]) -> Series {
-		let data: List[I64] = []
-		let valid: List[Bool] = []
+		let data = List[I64].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
 		for opt in values {
 			match opt {
 				.Some(v) => {
@@ -438,14 +396,10 @@ def Series {
 		if values.Len() != validity.Len() {
 			return .Err(DataFrameError.LengthMismatch("values and validity lengths must match"))
 		}
-		let copy: List[I64] = []
-		let vcopy: List[Bool] = []
-		var i: I64 = 0
-		for i < values.Len() {
-			copy.Push(values[i])
-			vcopy.Push(validity[i])
-			i += 1
-		}
+		let copy = List[I64].WithCapacity(values.Len())
+		let vcopy = List[Bool].WithCapacity(validity.Len())
+		copy.AppendSlice(values.AsSlice())
+		vcopy.AppendSlice(validity.AsSlice())
 		.Ok(Series{
 			name: name
 			dtype: .Int64
@@ -461,10 +415,8 @@ def Series {
 	/// Creates a non-null `Float64` `Series`.
 
 	pub fun FromFloat64(name: String, values: List[F64]) -> Series {
-		let copy: List[F64] = []
-		for v in values {
-			copy.Push(v)
-		}
+		let copy = List[F64].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
 		Series{
 			name: name
 			dtype: .Float64
@@ -480,8 +432,8 @@ def Series {
 	/// Creates a nullable `Float64` `Series` from optional values.
 
 	pub fun FromOptFloat64(name: String, values: List[?F64]) -> Series {
-		let data: List[F64] = []
-		let valid: List[Bool] = []
+		let data = List[F64].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
 		for opt in values {
 			match opt {
 				.Some(v) => {
@@ -512,14 +464,10 @@ def Series {
 		if values.Len() != validity.Len() {
 			return .Err(DataFrameError.LengthMismatch("values and validity lengths must match"))
 		}
-		let copy: List[F64] = []
-		let vcopy: List[Bool] = []
-		var i: I64 = 0
-		for i < values.Len() {
-			copy.Push(values[i])
-			vcopy.Push(validity[i])
-			i += 1
-		}
+		let copy = List[F64].WithCapacity(values.Len())
+		let vcopy = List[Bool].WithCapacity(validity.Len())
+		copy.AppendSlice(values.AsSlice())
+		vcopy.AppendSlice(validity.AsSlice())
 		.Ok(Series{
 			name: name
 			dtype: .Float64
@@ -535,10 +483,8 @@ def Series {
 	/// Creates a non-null `Bool` `Series`.
 
 	pub fun FromBool(name: String, values: List[Bool]) -> Series {
-		let copy: List[Bool] = []
-		for v in values {
-			copy.Push(v)
-		}
+		let copy = List[Bool].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
 		Series{
 			name: name
 			dtype: .Bool
@@ -554,8 +500,8 @@ def Series {
 	/// Creates a nullable `Bool` `Series` from optional values.
 
 	pub fun FromOptBool(name: String, values: List[?Bool]) -> Series {
-		let data: List[Bool] = []
-		let valid: List[Bool] = []
+		let data = List[Bool].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
 		for opt in values {
 			match opt {
 				.Some(v) => {
@@ -583,10 +529,8 @@ def Series {
 	/// Creates a non-null `Utf8` `Series`.
 
 	pub fun FromUtf8(name: String, values: List[String]) -> Series {
-		let copy: List[String] = []
-		for v in values {
-			copy.Push(v)
-		}
+		let copy = List[String].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
 		Series{
 			name: name
 			dtype: .Utf8
@@ -602,8 +546,8 @@ def Series {
 	/// Creates a nullable `Utf8` `Series` from optional values.
 
 	pub fun FromOptUtf8(name: String, values: List[?String]) -> Series {
-		let data: List[String] = []
-		let valid: List[Bool] = []
+		let data = List[String].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
 		for opt in values {
 			match opt {
 				.Some(v) => {
@@ -631,7 +575,7 @@ def Series {
 	/// Creates a non-null `Binary` `Series`.
 
 	pub fun FromBinary(name: String, values: List[List[U8]]) -> Series {
-		let copy: List[List[U8]] = []
+		let copy = List[List[U8]].WithCapacity(values.Len())
 		for v in values {
 			copy.Push(CloneBytes(v))
 		}
@@ -650,8 +594,8 @@ def Series {
 	/// Creates a nullable `Binary` `Series` from optional values.
 
 	pub fun FromOptBinary(name: String, values: List[?List[U8]]) -> Series {
-		let data: List[List[U8]] = []
-		let valid: List[Bool] = []
+		let data = List[List[U8]].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
 		for opt in values {
 			match opt {
 				.Some(v) => {
@@ -681,8 +625,8 @@ def Series {
 	pub fun FromScalars(name: String, dtype: DataType, values: List[Scalar]) -> Series ! DataFrameError {
 		match dtype {
 			.Int64 => {
-				let data: List[I64] = []
-				let valid: List[Bool] = []
+				let data = List[I64].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
 				for s in values {
 					match s {
 						.Null => {
@@ -708,8 +652,8 @@ def Series {
 				})
 			}
 			.Float64 => {
-				let data: List[F64] = []
-				let valid: List[Bool] = []
+				let data = List[F64].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
 				for s in values {
 					match s {
 						.Null => {
@@ -739,8 +683,8 @@ def Series {
 				})
 			}
 			.Bool => {
-				let data: List[Bool] = []
-				let valid: List[Bool] = []
+				let data = List[Bool].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
 				for s in values {
 					match s {
 						.Null => {
@@ -766,8 +710,8 @@ def Series {
 				})
 			}
 			.Utf8 => {
-				let data: List[String] = []
-				let valid: List[Bool] = []
+				let data = List[String].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
 				for s in values {
 					match s {
 						.Null => {
@@ -793,8 +737,8 @@ def Series {
 				})
 			}
 			.Binary => {
-				let data: List[List[U8]] = []
-				let valid: List[Bool] = []
+				let data = List[List[U8]].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
 				for s in values {
 					match s {
 						.Null => {
@@ -972,11 +916,12 @@ def Series {
 		let len = if length < 0 { 0 } else { length }
 		let end = if start + len > n { n } else { start + len }
 		let srcValid = self.validity
-		let valid: List[Bool] = []
+		let span = end - start
+		let valid: List[Bool] = List[Bool].WithCapacity(span)
 		match self.dtype {
 			.Int64 => {
 				let src = self.int64Data
-				let d: List[I64] = []
+				let d: List[I64] = List[I64].WithCapacity(span)
 				var i = start
 				for i < end {
 					valid.Push(srcValid[i])
@@ -987,7 +932,7 @@ def Series {
 			}
 			.Float64 => {
 				let src = self.float64Data
-				let d: List[F64] = []
+				let d: List[F64] = List[F64].WithCapacity(span)
 				var i = start
 				for i < end {
 					valid.Push(srcValid[i])
@@ -998,7 +943,7 @@ def Series {
 			}
 			.Bool => {
 				let src = self.boolData
-				let d: List[Bool] = []
+				let d: List[Bool] = List[Bool].WithCapacity(span)
 				var i = start
 				for i < end {
 					valid.Push(srcValid[i])
@@ -1009,7 +954,7 @@ def Series {
 			}
 			.Utf8 => {
 				let src = self.utf8Data
-				let d: List[String] = []
+				let d: List[String] = List[String].WithCapacity(span)
 				var i = start
 				for i < end {
 					valid.Push(srcValid[i])
@@ -1020,7 +965,7 @@ def Series {
 			}
 			.Binary => {
 				let src = self.binaryData
-				let d: List[List[U8]] = []
+				let d: List[List[U8]] = List[List[U8]].WithCapacity(span)
 				var i = start
 				for i < end {
 					let ok = srcValid[i]
@@ -1043,11 +988,11 @@ def Series {
 		let srcValid = self.validity
 		let n = srcValid.Len()
 		let m = indices.Len()
-		let valid: List[Bool] = []
+		let valid: List[Bool] = List[Bool].WithCapacity(m)
 		match self.dtype {
 			.Int64 => {
 				let src = self.int64Data
-				let d: List[I64] = []
+				let d: List[I64] = List[I64].WithCapacity(m)
 				var i: I64 = 0
 				for i < m {
 					let idx = indices[i]
@@ -1064,7 +1009,7 @@ def Series {
 			}
 			.Float64 => {
 				let src = self.float64Data
-				let d: List[F64] = []
+				let d: List[F64] = List[F64].WithCapacity(m)
 				var i: I64 = 0
 				for i < m {
 					let idx = indices[i]
@@ -1081,7 +1026,7 @@ def Series {
 			}
 			.Bool => {
 				let src = self.boolData
-				let d: List[Bool] = []
+				let d: List[Bool] = List[Bool].WithCapacity(m)
 				var i: I64 = 0
 				for i < m {
 					let idx = indices[i]
@@ -1098,7 +1043,7 @@ def Series {
 			}
 			.Utf8 => {
 				let src = self.utf8Data
-				let d: List[String] = []
+				let d: List[String] = List[String].WithCapacity(m)
 				var i: I64 = 0
 				for i < m {
 					let idx = indices[i]
@@ -1115,7 +1060,7 @@ def Series {
 			}
 			.Binary => {
 				let src = self.binaryData
-				let d: List[List[U8]] = []
+				let d: List[List[U8]] = List[List[U8]].WithCapacity(m)
 				var i: I64 = 0
 				for i < m {
 					let idx = indices[i]
@@ -1134,15 +1079,16 @@ def Series {
 	}
 
 	// Internal typed mask gather used by `DataFrame.Filter`/`DataFrame.FilterByMask` to avoid
-	// materializing an intermediate row-index list. Caller guarantees `mask.Len() == self.Len()`.
-	fun FilterMask(self, mask: List[Bool]) -> Series {
+	// materializing an intermediate row-index list. Caller guarantees `mask.Len() == self.Len()`
+	// and supplies the exact kept-row count so each output column allocates once.
+	fun FilterMask(self, mask: List[Bool], kept: I64) -> Series {
 		let srcValid = self.validity
 		let n = srcValid.Len()
-		let valid: List[Bool] = []
+		let valid = List[Bool].WithCapacity(kept)
 		match self.dtype {
 			.Int64 => {
 				let src = self.int64Data
-				let d: List[I64] = []
+				let d = List[I64].WithCapacity(kept)
 				var i: I64 = 0
 				for i < n {
 					if mask[i] {
@@ -1156,7 +1102,7 @@ def Series {
 			}
 			.Float64 => {
 				let src = self.float64Data
-				let d: List[F64] = []
+				let d = List[F64].WithCapacity(kept)
 				var i: I64 = 0
 				for i < n {
 					if mask[i] {
@@ -1170,7 +1116,7 @@ def Series {
 			}
 			.Bool => {
 				let src = self.boolData
-				let d: List[Bool] = []
+				let d = List[Bool].WithCapacity(kept)
 				var i: I64 = 0
 				for i < n {
 					if mask[i] {
@@ -1184,7 +1130,7 @@ def Series {
 			}
 			.Utf8 => {
 				let src = self.utf8Data
-				let d: List[String] = []
+				let d = List[String].WithCapacity(kept)
 				var i: I64 = 0
 				for i < n {
 					if mask[i] {
@@ -1198,7 +1144,7 @@ def Series {
 			}
 			.Binary => {
 				let src = self.binaryData
-				let d: List[List[U8]] = []
+				let d = List[List[U8]].WithCapacity(kept)
 				var i: I64 = 0
 				for i < n {
 					if mask[i] {
@@ -1509,20 +1455,25 @@ def Series {
 		}
 		match self.dtype {
 			.Int64 => {
-				let canon = StringBuilder.New()
-				canon.AppendI64(self.int64Data[idx])
-				AppendTaggedKey(sb, "VI", canon.Build())
+				let v = self.int64Data[idx]
+				let mag = if v < 0 { 0u64 - v as U64 } else { v as U64 }
+				let digits = DecimalDigitsU64(mag)
+				let canonLen = if v < 0 { digits + 1 } else { digits }
+				sb.Append("VI")
+				sb.AppendI64(canonLen)
+				sb.Append(":")
+				sb.AppendI64(v)
+				sb.Append(";")
 			}
 			.Float64 => {
-				let canon = StringBuilder.New()
-				canon.AppendU64(F64ToBits(self.float64Data[idx]))
-				AppendTaggedKey(sb, "VF", canon.Build())
+				let u = F64ToBits(self.float64Data[idx])
+				sb.Append("VF")
+				sb.AppendI64(DecimalDigitsU64(u))
+				sb.Append(":")
+				sb.AppendU64(u)
+				sb.Append(";")
 			}
-			.Bool => {
-				let canon = StringBuilder.New()
-				canon.Append(if self.boolData[idx] { "1" } else { "0" })
-				AppendTaggedKey(sb, "VB", canon.Build())
-			}
+			.Bool => AppendTaggedKey(sb, "VB", if self.boolData[idx] { "1" } else { "0" })
 			.Utf8 => AppendTaggedKey(sb, "VU", self.utf8Data[idx])
 			.Binary => AppendTaggedKey(sb, "VX", BytesToHex(self.binaryData[idx]))
 		}
@@ -1561,12 +1512,8 @@ def Series {
 
 	pub fun RawInt64(self) -> List[I64] {
 		let src = self.int64Data
-		let out: List[I64] = []
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
+		let out = List[I64].WithCapacity(src.Len())
+		out.AppendSlice(src.AsSlice())
 		out
 	}
 
@@ -1574,12 +1521,8 @@ def Series {
 
 	pub fun RawFloat64(self) -> List[F64] {
 		let src = self.float64Data
-		let out: List[F64] = []
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
+		let out = List[F64].WithCapacity(src.Len())
+		out.AppendSlice(src.AsSlice())
 		out
 	}
 
@@ -1587,12 +1530,8 @@ def Series {
 
 	pub fun RawBool(self) -> List[Bool] {
 		let src = self.boolData
-		let out: List[Bool] = []
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
+		let out = List[Bool].WithCapacity(src.Len())
+		out.AppendSlice(src.AsSlice())
 		out
 	}
 
@@ -1600,12 +1539,8 @@ def Series {
 
 	pub fun RawUtf8(self) -> List[String] {
 		let src = self.utf8Data
-		let out: List[String] = []
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
+		let out = List[String].WithCapacity(src.Len())
+		out.AppendSlice(src.AsSlice())
 		out
 	}
 
@@ -1613,7 +1548,7 @@ def Series {
 
 	pub fun RawBinary(self) -> List[List[U8]] {
 		let src = self.binaryData
-		let out: List[List[U8]] = []
+		let out = List[List[U8]].WithCapacity(src.Len())
 		var i: I64 = 0
 		for i < src.Len() {
 			out.Push(CloneBytes(src[i]))

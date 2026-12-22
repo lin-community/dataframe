@@ -13,28 +13,20 @@ const VARINT64_MAX_SHIFT: U64 = 70u64
 const THRIFT_MAX_NESTING_DEPTH: I64 = 64
 
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	var i: I64 = 0
-	let n = src.Len()
-	for i < n {
-		dst.Push(src[i])
-		i += 1
+	if src.Len() > 0 {
+		dst.AppendSlice(src.AsSlice())
 	}
 }
 
 fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, length: I64) {
-	var i: I64 = 0
-	for i < length {
-		dst.Push(src[start + i])
-		i += 1
+	if length > 0 {
+		dst.AppendSlice(src.AsSlice()[start..start + length])
 	}
 }
 
 fun AppendStringBytes(dst: List[U8], s: String) {
-	var i: I64 = 0
-	let n = s.Len()
-	for i < n {
-		dst.Push(s.ByteAt(i))
-		i += 1
+	if s.Len() > 0 {
+		dst.AppendSlice(s.Bytes())
 	}
 }
 
@@ -59,20 +51,6 @@ fun AppendLeU64(buf: List[U8], v: U64) {
 	buf.Push((v >> 40u64 & 0xFFu64) as U8)
 	buf.Push((v >> 48u64 & 0xFFu64) as U8)
 	buf.Push((v >> 56u64 & 0xFFu64) as U8)
-}
-
-fun ReadLeU16(data: List[U8], pos: I64) -> U16 {
-	data[pos] as U16 | data[pos + 1] as U16 << 8u16
-}
-
-fun ReadLeU32(data: List[U8], pos: I64) -> U32 {
-	data[pos] as U32 | data[pos + 1] as U32 << 8u32 | data[pos + 2] as U32 << 16u32 | data[pos + 3] as U32 << 24u32
-}
-
-fun ReadLeU64(data: List[U8], pos: I64) -> U64 {
-	let lo = ReadLeU32(data, pos) as U64
-	let hi = ReadLeU32(data, pos + 4) as U64
-	lo | hi << 32u64
 }
 
 fun ReadVarint32At(data: List[U8], startPos: I64, endPos: I64, errKind: DataFrameErrorKind, errMsg: String) -> struct(U32, I64) ! DataFrameError {

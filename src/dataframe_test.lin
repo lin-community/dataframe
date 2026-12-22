@@ -2162,3 +2162,180 @@ fun TestJoinKeyDataTypeCompatibilityAllVariants(t: ^testing.Test) {
 		i += 1
 	}
 }
+
+@Test
+fun TestBatchGatherZeroKeptMaskAndBoundsAdversarial(t: ^testing.Test) {
+	let blob: List[U8] = [9u8, 8u8]
+	let df = match DataFrame.New([Series.FromOptInt64("i", [.Some(1), .None, .Some(3), .Some(4)]), Series.FromOptFloat64("f", [.Some(1.5), .Some(2.5), .None, .Some(4.5)]), Series.FromOptBool("b", [.Some(true), .Some(false), .None, .Some(true)]), Series.FromOptUtf8("s", [.Some("x"), .Some("y"), .Some("z"), .None]), Series.FromOptBinary("bin", [.Some(blob), .None, .Some(blob), .Some(blob)])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	// Length-mismatched masks must be rejected instead of silently truncating columns.
+	match df.FilterByMask([true, false]) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "length mismatch")
+	}
+	// All-false mask (kept == 0) preserves schema with zero-length columns of each dtype.
+	let noMask: List[Bool] = [false, false, false, false]
+	let noneKept = match df.FilterByMask(noMask) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(noneKept.NumRows(), 0)
+	t.Equal(noneKept.NumCols(), 5)
+	match noneKept.Column("i") {
+		.Ok(c) => {
+			t.Equal(c.Len(), 0)
+			t.Equal(c.dtype.ToString(), "i64")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match noneKept.Column("bin") {
+		.Ok(c) => t.Equal(c.Len(), 0)
+		.Err(_) => t.Assert(false)
+	}
+	let predNone = df.Filter((frame: DataFrame, row: I64) => false)
+	t.Equal(predNone.NumRows(), 0)
+	t.Equal(predNone.NumCols(), 5)
+	let emptyMask: List[Bool] = []
+	let noCols = DataFrame.Empty()
+	let noColsFiltered = match noCols.FilterByMask(emptyMask) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(noColsFiltered.NumRows(), 0)
+	t.Equal(noColsFiltered.NumCols(), 0)
+	// Slice clamps negative offsets, negative lengths, and past-end ranges to empty/valid spans.
+	t.Equal(df.Slice(-3, 2).NumRows(), 2)
+	t.Equal(df.Slice(10, 5).NumRows(), 0)
+	t.Equal(df.Slice(1, -4).NumRows(), 0)
+	t.Equal(df.Slice(1, 100).NumRows(), 3)
+	match df.Slice(2, 100).Column("i") {
+		.Ok(c) => t.Assert(c.GetInt64(0) == .Some(3))
+		.Err(_) => t.Assert(false)
+	}
+	// Take maps negative/out-of-range indices to null rows and empty index lists to zero rows.
+	let taken = df.Take([2, -1, 10])
+	t.Equal(taken.NumRows(), 3)
+	match taken.Column("i") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(3))
+			t.Assert(c.IsNull(1))
+			t.Assert(c.IsNull(2))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	let noIdx: List[I64] = []
+	t.Equal(df.Take(noIdx).NumRows(), 0)
+	let zeroRows = match DataFrame.New([Series.Empty("id", .Int64)]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let zeroFiltered = match zeroRows.FilterByMask(emptyMask) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(zeroFiltered.NumRows(), 0)
+	t.Equal(zeroFiltered.NumCols(), 1)
+}
+
+@Test
+fun TestNativeNumericKeyCsvDelimiterAndMaskGatherRegression(t: ^testing.Test) {
+	// Canonical numeric group keys length-prefix decimal values correctly across negative and MinI64 edge values.
+	let minI64 = -9223372036854775807 - 1
+	let keyDf = match DataFrame.New([Series.FromInt64("k", [minI64, -1, 0, minI64, -1]), Series.FromInt64("v", [1, 2, 3, 4, 5])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let gb = match keyDf.GroupBy(["k"]) {
+		.Ok(g) => g
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let agg = match gb.Agg([AggSpec.Count("v", "n")]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(agg.NumRows(), 3)
+	match agg.Column("k") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(minI64))
+			t.Assert(c.GetInt64(1) == .Some(-1))
+			t.Assert(c.GetInt64(2) == .Some(0))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match agg.Column("n") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(2))
+			t.Assert(c.GetInt64(1) == .Some(2))
+			t.Assert(c.GetInt64(2) == .Some(1))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// CSV float fast path preserves quoting when the delimiter occurs in the formatted number.
+	let floatDf = match DataFrame.New([Series.FromFloat64("v", [-1.5, 2.5])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(floatDf.ToCsv(), "v\n-1.5\n2.5\n")
+	t.Equal(floatDf.ToCsvWith(CsvOptions{ delimiter: b'-'; hasHeader: true; inferTypes: false }), "v\n\"-1.5\"\n2.5\n")
+
+	// Exact-capacity mask gather preserves all kept values and null slots across dtypes.
+	let maskDf = match DataFrame.New([Series.FromOptInt64("i", [.Some(10), .None, .Some(30)]), Series.FromOptBool("b", [.Some(true), .Some(false), .None])]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let gathered = match maskDf.FilterByMask([true, false, true]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(gathered.NumRows(), 2)
+	match gathered.Column("i") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(10))
+			t.Assert(c.GetInt64(1) == .Some(30))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match gathered.Column("b") {
+		.Ok(c) => {
+			t.Assert(c.GetBool(0) == .Some(true))
+			t.Assert(c.IsNull(1))
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
