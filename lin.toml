@@ -1,6 +1,6 @@
 [package]
 name = "dataframe"
-version = "0.1.4"
+version = "0.2.0"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin columnar DataFrame, Series, CSV/NDJSON codecs, and Apache Parquet Pro (Thrift Compact, RLE_DICTIONARY, DATA_PAGE_V2, RowGroup Statistics/Pushdown, Snappy/Gzip/Zstd/LZ4_RAW) reader/writer."
