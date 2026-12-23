@@ -1,7 +1,7 @@
 [package]
 name = "dataframe"
-version = "0.2.0"
-lin = ">=0.20.0"
+version = "0.2.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin columnar DataFrame, Series, CSV/NDJSON codecs, and Apache Parquet Pro (Thrift Compact, RLE_DICTIONARY, DATA_PAGE_V2, RowGroup Statistics/Pushdown, Snappy/Gzip/Zstd/LZ4_RAW) reader/writer."
 description_zh = "纯 Lin 实现的列式 DataFrame、Series、CSV/NDJSON 编解码器及 Apache Parquet Pro（Thrift Compact、RLE_DICTIONARY、DATA_PAGE_V2、RowGroup 统计与谓词下推、Snappy/Gzip/Zstd/LZ4_RAW）读写库。"
