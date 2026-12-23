@@ -1,0 +1,163 @@
+//! Parquet `DATA_PAGE_V2` Thrift header serialization/deserialization and page body decoder.
+
+// Apache Parquet `DataPageHeaderV2` Thrift Compact field IDs (`parquet.thrift`).
+const PQ_FID_DPH2_NUM_VALUES: I16 = 1 as I16
+const PQ_FID_DPH2_NUM_NULLS: I16 = 2 as I16
+const PQ_FID_DPH2_NUM_ROWS: I16 = 3 as I16
+const PQ_FID_DPH2_ENCODING: I16 = 4 as I16
+const PQ_FID_DPH2_DEF_BYTE_LEN: I16 = 5 as I16
+const PQ_FID_DPH2_REP_BYTE_LEN: I16 = 6 as I16
+const PQ_FID_DPH2_IS_COMPRESSED: I16 = 7 as I16
+
+/// Decoded Parquet `DataPageHeaderV2` (`parquet.thrift`).
+pub struct ParquetDataPageHeaderV2 {
+	pub numValues: I32 = 0 as I32
+	pub numNulls: I32 = 0 as I32
+	pub numRows: I32 = 0 as I32
+	pub encoding: I32 = PQ_ENC_PLAIN
+	pub defLevelsByteLen: I32 = 0 as I32
+	pub repLevelsByteLen: I32 = 0 as I32
+	pub isCompressed: Bool = true
+}
+
+fun WriteDataPageHeaderV2(var w: ThriftWriter, hdr: ParquetDataPageHeaderV2) {
+	w.BeginStruct()
+	w.WriteI32Field(PQ_FID_DPH2_NUM_VALUES, hdr.numValues)
+	w.WriteI32Field(PQ_FID_DPH2_NUM_NULLS, hdr.numNulls)
+	w.WriteI32Field(PQ_FID_DPH2_NUM_ROWS, hdr.numRows)
+	w.WriteI32Field(PQ_FID_DPH2_ENCODING, hdr.encoding)
+	w.WriteI32Field(PQ_FID_DPH2_DEF_BYTE_LEN, hdr.defLevelsByteLen)
+	w.WriteI32Field(PQ_FID_DPH2_REP_BYTE_LEN, hdr.repLevelsByteLen)
+	w.WriteBoolField(PQ_FID_DPH2_IS_COMPRESSED, hdr.isCompressed)
+	w.EndStruct()
+}
+
+fun ReadDataPageHeaderV2(var r: ThriftReader) -> ParquetDataPageHeaderV2 ! DataFrameError {
+	var hdr = ParquetDataPageHeaderV2{}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 {
+				hdr.numValues = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I32 {
+				hdr.numNulls = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I32 {
+				hdr.numRows = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_I32 {
+				hdr.encoding = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_I32 {
+				hdr.defLevelsByteLen = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_I32 {
+				hdr.repLevelsByteLen = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			7 => if fh.fieldType == THRIFT_BOOL_TRUE || fh.fieldType == THRIFT_BOOL_FALSE {
+				hdr.isCompressed = fh.fieldType == THRIFT_BOOL_TRUE
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}
+
+/// Decodes a `DATA_PAGE_V2` body (uncompressed repetition/definition levels followed by
+/// optionally compressed `PLAIN` or `RLE_DICTIONARY`/`PLAIN_DICTIONARY` values) into `builder`.
+fun DecodeDataPageV2IntoBuilder(builder: ParquetColumnBuilder, dict: ParquetDictionary, schemaElem: ParquetSchemaElement, isOptional: Bool, codec: ParquetCompression, pageHdr: ParquetPageHeader, data: List[U8], bodyStart: I64, compSize: I64, uncompSize: I64, remainingVals: I64) -> I64 ! DataFrameError {
+	if !pageHdr.hasDataPageHeaderV2 {
+		return .Err(DataFrameError.ParquetError("DATA_PAGE_V2 missing DataPageHeaderV2"))
+	}
+	let dph2 = pageHdr.dataPageHeaderV2
+	let isPlain = dph2.encoding == PQ_ENC_PLAIN
+	let isDict = dph2.encoding == PQ_ENC_RLE_DICTIONARY || dph2.encoding == PQ_ENC_PLAIN_DICTIONARY
+	if !isPlain && !isDict {
+		return .Err(DataFrameError.ParquetError("unsupported Parquet DATA_PAGE_V2 encoding"))
+	}
+	let pageNumValues = dph2.numValues as I64
+	let pageNumNulls = dph2.numNulls as I64
+	let defLen = dph2.defLevelsByteLen as I64
+	let repLen = dph2.repLevelsByteLen as I64
+	if pageNumValues < 0 || pageNumNulls < 0 || pageNumNulls > pageNumValues {
+		return .Err(DataFrameError.ParquetError("invalid num_values/num_nulls in DataPageHeaderV2"))
+	}
+	if defLen < 0 || repLen < 0 || repLen > compSize - defLen || repLen > uncompSize - defLen {
+		return .Err(DataFrameError.ParquetError("invalid level byte lengths in DataPageHeaderV2"))
+	}
+	if pageNumValues > remainingVals {
+		return .Err(DataFrameError.ParquetError("DATA_PAGE_V2 num_values exceeds column chunk num_values"))
+	}
+
+	let validStart = builder.validity.Len()
+	let defStart = bodyStart + repLen
+	let defEnd = defStart + defLen
+	if isOptional {
+		if defLen > 0 {
+			try DecodeRleHybridBoolRangeInto(builder.validity, data, defStart, defEnd, pageNumValues)
+		} else if pageNumNulls == 0 {
+			var vi: I64 = 0
+			for vi < pageNumValues {
+				builder.validity.Push(true)
+				vi += 1
+			}
+		} else if pageNumNulls == pageNumValues {
+			var vi: I64 = 0
+			for vi < pageNumValues {
+				builder.validity.Push(false)
+				vi += 1
+			}
+		} else {
+			return .Err(DataFrameError.ParquetError("DATA_PAGE_V2 missing definition levels for nullable values"))
+		}
+	} else {
+		var vi: I64 = 0
+		for vi < pageNumValues {
+			builder.validity.Push(true)
+			vi += 1
+		}
+	}
+
+	let valCompSize = compSize - repLen - defLen
+	let valUncompSize = uncompSize - repLen - defLen
+	var valBuf = data
+	var valStart = defEnd
+	var valEnd = defEnd + valCompSize
+	let needDecompress = dph2.isCompressed && (match codec {
+		.Uncompressed => false
+		_ => true
+	})
+	if needDecompress {
+		let decomp = try ParquetDecompressPageRange(codec, data, defEnd, valCompSize, valUncompSize, valUncompSize)
+		valBuf = decomp
+		valStart = 0
+		valEnd = decomp.Len()
+	} else if valCompSize != valUncompSize {
+		return .Err(DataFrameError.ParquetError("uncompressed DATA_PAGE_V2 payload size does not match PageHeader"))
+	}
+
+	if isPlain {
+		try DecodePlainValuesIntoBuilder(builder, valBuf, valStart, valEnd, schemaElem.physType, validStart, pageNumValues)
+	} else {
+		try DecodeDictIndicesIntoBuilder(builder, dict, valBuf, valStart, valEnd, validStart, pageNumValues)
+	}
+	.Ok(pageNumValues)
+}

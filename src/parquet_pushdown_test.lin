@@ -1,0 +1,169 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
+	// Build 5 disjoint RowGroups (100 rows each = 500 rows):
+	// RG0: id [0..99],    score [0.0..9.9],   tag "grp-0", all non-null
+	// RG1: id [100..199], score [10.0..19.9], tag "grp-1", has nulls
+	// RG2: id [200..299], score [20.0..29.9], tag "grp-2", all-null opt_col
+	// RG3: id [300..399], score [30.0..39.9], tag "grp-3", all non-null
+	// RG4: id [400..499], score [40.0..49.9], tag "grp-4", all non-null
+	let n: I64 = 500
+	let ids: List[I64] = []
+	let scores: List[F64] = []
+	let tags: List[String] = []
+	let optVals: List[?I64] = []
+	let flags: List[Bool] = []
+	var i: I64 = 0
+	for i < n {
+		let rgIdx = i / 100
+		ids.Push(i)
+		scores.Push(i as F64 * 0.1)
+		tags.Push("grp-" + rgIdx.ToString())
+		if rgIdx == 2 {
+			optVals.Push(.None)
+		} else if rgIdx == 1 && i % 2 == 0 {
+			optVals.Push(.None)
+		} else {
+			optVals.Push(.Some(i))
+		}
+		flags.Push(rgIdx >= 3)
+		i += 1
+	}
+
+	let df = match DataFrame.New([Series.FromInt64("id", ids), Series.FromFloat64("score", scores), Series.FromUtf8("tag", tags), Series.FromOptInt64("opt_col", optVals), Series.FromBool("flag", flags)]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let pq = match df.ToParquetWith(ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 100 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	// Verify Statistics written to FileMetaData
+	let meta = match ReadParquetMetaData(pq) {
+		.Ok(m) => m
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(meta.rowGroups.Len(), 5)
+	let rg0IdStats = meta.rowGroups[0].columns[0].metaData.statistics
+	t.Assert(meta.rowGroups[0].columns[0].metaData.hasStatistics)
+	t.Assert(rg0IdStats.MinInt64() == .Some(0))
+	t.Assert(rg0IdStats.MaxInt64() == .Some(99))
+	t.Equal(rg0IdStats.nullCount, 0)
+
+	let rg2OptStats = meta.rowGroups[2].columns[3].metaData.statistics
+	t.Equal(rg2OptStats.nullCount, 100)
+	t.Assert(!rg2OptStats.hasMinValue)
+
+	// 1. Eq on id == 250 -> skips 4 of 5 RowGroups!
+	let resEq = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Eq("id", .Int64(250))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resEq.stats.totalRowGroups, 5)
+	t.Equal(resEq.stats.skippedRowGroups, 4)
+	t.Equal(resEq.stats.readRowGroups, 1)
+	t.Equal(resEq.frame.NumRows(), 100)
+
+	// 2. Range AND: id >= 150 AND id < 300 -> keeps RG1 + RG2 (skips 3 of 5)
+	let resRange = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.GtEq("id", .Int64(150)), ParquetPredicate.Lt("id", .Int64(300))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resRange.stats.skippedRowGroups, 3)
+	t.Equal(resRange.stats.readRowGroups, 2)
+	t.Equal(resRange.frame.NumRows(), 200)
+
+	// 3. String predicate on non-projected column: tag == "grp-4", project only ["id"]
+	let resStr = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.ProjectWithPredicates(["id"], [ParquetPredicate.Eq("tag", .Utf8("grp-4"))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resStr.stats.skippedRowGroups, 4)
+	t.Equal(resStr.frame.NumCols(), 1)
+	t.Equal(resStr.frame.NumRows(), 100)
+
+	// 4. NotEq on constant tag "grp-0" skips RG0 only
+	let resNeq = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.NotEq("tag", .Utf8("grp-0"))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resNeq.stats.skippedRowGroups, 1)
+	t.Equal(resNeq.stats.readRowGroups, 4)
+
+	// 5. IsNull on opt_col -> only RG1 and RG2 have nulls (skips 3)
+	let resIsNull = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.IsNull("opt_col")])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resIsNull.stats.skippedRowGroups, 3)
+	t.Equal(resIsNull.stats.readRowGroups, 2)
+
+	// 6. IsNotNull on opt_col -> RG2 is all-null (skips 1)
+	let resNotNull = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.IsNotNull("opt_col")])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resNotNull.stats.skippedRowGroups, 1)
+	t.Equal(resNotNull.stats.readRowGroups, 4)
+
+	// 7. Bool predicate flag == true -> skips RG0, RG1, RG2 (3 skipped)
+	let resBool = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Eq("flag", .Bool(true))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resBool.stats.skippedRowGroups, 3)
+	t.Equal(resBool.stats.readRowGroups, 2)
+
+	// 8. Disjoint range skips ALL 5 RowGroups -> empty DataFrame with full schema
+	let resEmpty = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Gt("score", .Float64(999.0))])) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(resEmpty.stats.skippedRowGroups, 5)
+	t.Equal(resEmpty.frame.NumRows(), 0)
+	t.Equal(resEmpty.frame.NumCols(), 5)
+
+	// 9. Unknown predicate column fails cleanly with ColumnNotFound
+	match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Eq("does_not_exist", .Int64(1))])) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "column not found")
+	}
+}

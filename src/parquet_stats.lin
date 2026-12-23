@@ -1,0 +1,435 @@
+//! Parquet RowGroup column `Statistics` Thrift serialization, computation, and typed decoders.
+
+import core.bits
+
+// Apache Parquet `Statistics` Thrift Compact field IDs (`parquet.thrift`).
+const PQ_FID_STAT_MAX_LEGACY: I16 = 1 as I16
+const PQ_FID_STAT_MIN_LEGACY: I16 = 2 as I16
+const PQ_FID_STAT_NULL_COUNT: I16 = 3 as I16
+const PQ_FID_STAT_DISTINCT_COUNT: I16 = 4 as I16
+const PQ_FID_STAT_MAX_VALUE: I16 = 5 as I16
+const PQ_FID_STAT_MIN_VALUE: I16 = 6 as I16
+const PQ_FID_STAT_IS_MAX_EXACT: I16 = 7 as I16
+const PQ_FID_STAT_IS_MIN_EXACT: I16 = 8 as I16
+
+/// Column chunk `Statistics` (`parquet.thrift`) holding canonical `min_value`, `max_value`, and `null_count`.
+pub struct ParquetStatistics {
+	pub hasNullCount: Bool = false
+	pub nullCount: I64 = 0
+	pub hasMinValue: Bool = false
+	pub minValue: List[U8] = []
+	pub hasMaxValue: Bool = false
+	pub maxValue: List[U8] = []
+	pub isMinValueExact: Bool = true
+	pub isMaxValueExact: Bool = true
+}
+
+def ParquetStatistics {
+	pub fun MinInt64(self) -> ?I64 {
+		if !self.hasMinValue { return .None }
+		DecodeStatInt64(self.minValue)
+	}
+
+	pub fun MaxInt64(self) -> ?I64 {
+		if !self.hasMaxValue { return .None }
+		DecodeStatInt64(self.maxValue)
+	}
+
+	pub fun MinFloat64(self) -> ?F64 {
+		if !self.hasMinValue { return .None }
+		DecodeStatFloat64(self.minValue)
+	}
+
+	pub fun MaxFloat64(self) -> ?F64 {
+		if !self.hasMaxValue { return .None }
+		DecodeStatFloat64(self.maxValue)
+	}
+
+	pub fun MinBool(self) -> ?Bool {
+		if !self.hasMinValue || self.minValue.Len() != 1 { return .None }
+		.Some(self.minValue[0] != 0u8)
+	}
+
+	pub fun MaxBool(self) -> ?Bool {
+		if !self.hasMaxValue || self.maxValue.Len() != 1 { return .None }
+		.Some(self.maxValue[0] != 0u8)
+	}
+
+	pub fun MinUtf8(self) -> ?String {
+		if !self.hasMinValue { return .None }
+		.Some(String.FromBytes(self.minValue.AsSlice()))
+	}
+
+	pub fun MaxUtf8(self) -> ?String {
+		if !self.hasMaxValue { return .None }
+		.Some(String.FromBytes(self.maxValue.AsSlice()))
+	}
+
+	pub fun MinBinary(self) -> ?List[U8] {
+		if !self.hasMinValue { return .None }
+		.Some(CloneBytes(self.minValue))
+	}
+
+	pub fun MaxBinary(self) -> ?List[U8] {
+		if !self.hasMaxValue { return .None }
+		.Some(CloneBytes(self.maxValue))
+	}
+}
+
+// --- Statistics Thrift Serialization / Deserialization ---
+
+fun WriteParquetStatistics(var w: ThriftWriter, stats: ParquetStatistics) {
+	w.BeginStruct()
+	if stats.hasNullCount {
+		w.WriteI64Field(PQ_FID_STAT_NULL_COUNT, stats.nullCount)
+	}
+	if stats.hasMaxValue {
+		w.WriteBinaryField(PQ_FID_STAT_MAX_VALUE, stats.maxValue)
+	}
+	if stats.hasMinValue {
+		w.WriteBinaryField(PQ_FID_STAT_MIN_VALUE, stats.minValue)
+	}
+	if stats.hasMaxValue {
+		w.WriteBoolField(PQ_FID_STAT_IS_MAX_EXACT, stats.isMaxValueExact)
+	}
+	if stats.hasMinValue {
+		w.WriteBoolField(PQ_FID_STAT_IS_MIN_EXACT, stats.isMinValueExact)
+	}
+	w.EndStruct()
+}
+
+fun ReadParquetStatistics(var r: ThriftReader) -> ParquetStatistics ! DataFrameError {
+	var stats = ParquetStatistics{}
+	var hasLegacyMin = false
+	var legacyMin: List[U8] = []
+	var hasLegacyMax = false
+	var legacyMax: List[U8] = []
+
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_BINARY { // legacy Statistics.max
+				legacyMax = try r.ReadBinary()
+				hasLegacyMax = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_BINARY { // legacy Statistics.min
+				legacyMin = try r.ReadBinary()
+				hasLegacyMin = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I64 { // Statistics.null_count
+				stats.nullCount = try r.ReadI64()
+				stats.hasNullCount = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_BINARY { // Statistics.max_value
+				stats.maxValue = try r.ReadBinary()
+				stats.hasMaxValue = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_BINARY { // Statistics.min_value
+				stats.minValue = try r.ReadBinary()
+				stats.hasMinValue = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			7 => if fh.fieldType == THRIFT_BOOL_TRUE || fh.fieldType == THRIFT_BOOL_FALSE {
+				stats.isMaxValueExact = fh.fieldType == THRIFT_BOOL_TRUE
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			8 => if fh.fieldType == THRIFT_BOOL_TRUE || fh.fieldType == THRIFT_BOOL_FALSE {
+				stats.isMinValueExact = fh.fieldType == THRIFT_BOOL_TRUE
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+
+	if !stats.hasMinValue && hasLegacyMin {
+		stats.minValue = legacyMin
+		stats.hasMinValue = true
+	}
+	if !stats.hasMaxValue && hasLegacyMax {
+		stats.maxValue = legacyMax
+		stats.hasMaxValue = true
+	}
+	.Ok(stats)
+}
+
+// --- Column Chunk Statistics Computation (Write Side) ---
+
+fun EncodeStatI64(v: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(8)
+	AppendLeU64(out, v as U64)
+	out
+}
+
+fun EncodeStatF64(v: F64) -> List[U8] {
+	let out = List[U8].WithCapacity(8)
+	AppendLeU64(out, F64ToBits(v))
+	out
+}
+
+fun EncodeStatBool(v: Bool) -> List[U8] {
+	let out = List[U8].WithCapacity(1)
+	out.Push(if v { 1u8 } else { 0u8 })
+	out
+}
+
+fun EncodeStatString(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	AppendStringBytes(out, s)
+	out
+}
+
+/// Computes Apache Parquet column chunk `Statistics` (`min_value`, `max_value`, `null_count`)
+/// over rows `[rowStart .. rowStart + rowCount)` of `col`.
+pub fun ComputeColumnStatistics(col: Series, rowStart: I64, rowCount: I64) -> ParquetStatistics {
+	var nullCount: I64 = 0
+	var i: I64 = 0
+	match col.dtype {
+		.Int64 => {
+			let raw = col.RawInt64View()
+			var hasVal = false
+			var minV: I64 = 0
+			var maxV: I64 = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if !col.validity[r] {
+					nullCount += 1
+				} else {
+					let v = raw[r]
+					if !hasVal {
+						minV = v
+						maxV = v
+						hasVal = true
+					} else {
+						if v < minV {
+							minV = v
+						}
+						if v > maxV {
+							maxV = v
+						}
+					}
+				}
+				i += 1
+			}
+			if !hasVal {
+				return ParquetStatistics{ hasNullCount: true; nullCount: nullCount }
+			}
+			ParquetStatistics{
+				hasNullCount: true
+				nullCount: nullCount
+				hasMinValue: true
+				minValue: EncodeStatI64(minV)
+				hasMaxValue: true
+				maxValue: EncodeStatI64(maxV)
+			}
+		}
+		.Float64 => {
+			let raw = col.RawFloat64View()
+			var hasVal = false
+			var hasNaN = false
+			var minV: F64 = 0.0
+			var maxV: F64 = 0.0
+			for i < rowCount {
+				let r = rowStart + i
+				if !col.validity[r] {
+					nullCount += 1
+				} else {
+					let v = raw[r]
+					if IsF64NaN(v) {
+						hasNaN = true
+					} else {
+						if !hasVal {
+							minV = v
+							maxV = v
+							hasVal = true
+						} else {
+							if v < minV {
+								minV = v
+							}
+							if v > maxV {
+								maxV = v
+							}
+						}
+					}
+				}
+				i += 1
+			}
+			if !hasVal {
+				return ParquetStatistics{ hasNullCount: true; nullCount: nullCount }
+			}
+			// Apache Parquet spec: canonicalize signed zero bounds (-0.0 for min, +0.0 for max).
+			let finalMin = if minV == 0.0 { -0.0 } else { minV }
+			let finalMax = if maxV == 0.0 { 0.0 } else { maxV }
+			ParquetStatistics{
+				hasNullCount: true
+				nullCount: nullCount
+				hasMinValue: true
+				minValue: EncodeStatF64(finalMin)
+				hasMaxValue: true
+				maxValue: EncodeStatF64(finalMax)
+				isMinValueExact: !hasNaN
+				isMaxValueExact: !hasNaN
+			}
+		}
+		.Bool => {
+			let raw = col.RawBoolView()
+			var hasVal = false
+			var minV = false
+			var maxV = false
+			for i < rowCount {
+				let r = rowStart + i
+				if !col.validity[r] {
+					nullCount += 1
+				} else {
+					let v = raw[r]
+					if !hasVal {
+						minV = v
+						maxV = v
+						hasVal = true
+					} else {
+						if !v {
+							minV = false
+						}
+						if v {
+							maxV = true
+						}
+					}
+				}
+				i += 1
+			}
+			if !hasVal {
+				return ParquetStatistics{ hasNullCount: true; nullCount: nullCount }
+			}
+			ParquetStatistics{
+				hasNullCount: true
+				nullCount: nullCount
+				hasMinValue: true
+				minValue: EncodeStatBool(minV)
+				hasMaxValue: true
+				maxValue: EncodeStatBool(maxV)
+			}
+		}
+		.Utf8 => {
+			let raw = col.RawUtf8View()
+			var hasVal = false
+			var minV = ""
+			var maxV = ""
+			for i < rowCount {
+				let r = rowStart + i
+				if !col.validity[r] {
+					nullCount += 1
+				} else {
+					let v = raw[r]
+					if !hasVal {
+						minV = v
+						maxV = v
+						hasVal = true
+					} else {
+						if CompareStrings(v, minV) < 0 {
+							minV = v
+						}
+						if CompareStrings(v, maxV) > 0 {
+							maxV = v
+						}
+					}
+				}
+				i += 1
+			}
+			if !hasVal {
+				return ParquetStatistics{ hasNullCount: true; nullCount: nullCount }
+			}
+			ParquetStatistics{
+				hasNullCount: true
+				nullCount: nullCount
+				hasMinValue: true
+				minValue: EncodeStatString(minV)
+				hasMaxValue: true
+				maxValue: EncodeStatString(maxV)
+			}
+		}
+		.Binary => {
+			let raw = col.RawBinaryView()
+			var hasVal = false
+			var minIdx: I64 = -1
+			var maxIdx: I64 = -1
+			for i < rowCount {
+				let r = rowStart + i
+				if !col.validity[r] {
+					nullCount += 1
+				} else {
+					if !hasVal {
+						minIdx = r
+						maxIdx = r
+						hasVal = true
+					} else {
+						if CompareBytes(raw[r], raw[minIdx]) < 0 {
+							minIdx = r
+						}
+						if CompareBytes(raw[r], raw[maxIdx]) > 0 {
+							maxIdx = r
+						}
+					}
+				}
+				i += 1
+			}
+			if !hasVal {
+				return ParquetStatistics{ hasNullCount: true; nullCount: nullCount }
+			}
+			ParquetStatistics{
+				hasNullCount: true
+				nullCount: nullCount
+				hasMinValue: true
+				minValue: CloneBytes(raw[minIdx])
+				hasMaxValue: true
+				maxValue: CloneBytes(raw[maxIdx])
+			}
+		}
+	}
+}
+
+// --- Statistics Typed Decoders & RowGroup Predicate Pushdown Evaluation ---
+
+fun DecodeStatInt64(raw: List[U8]) -> ?I64 {
+	if raw.Len() == 8 {
+		return match bits.ReadU64LE(raw.AsSlice(), 0) {
+			.Some(v) => .Some(v as I64)
+			.None => .None
+		}
+	}
+	if raw.Len() == 4 {
+		return match bits.ReadU32LE(raw.AsSlice(), 0) {
+			.Some(v) => .Some(v as I32 as I64)
+			.None => .None
+		}
+	}
+	.None
+}
+
+fun DecodeStatFloat64(raw: List[U8]) -> ?F64 {
+	if raw.Len() == 8 {
+		return match bits.ReadU64LE(raw.AsSlice(), 0) {
+			.Some(v) => .Some(F64FromBits(v))
+			.None => .None
+		}
+	}
+	if raw.Len() == 4 {
+		return match bits.ReadU32LE(raw.AsSlice(), 0) {
+			.Some(v) => .Some(F32FromBits(v) as F64)
+			.None => .None
+		}
+	}
+	.None
+}

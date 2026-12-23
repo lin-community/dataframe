@@ -6,6 +6,10 @@ import core.bits
 pub enum ParquetCompression {
 	Uncompressed
 	Snappy
+	Gzip
+	Lz4
+	Zstd
+	Lz4Raw
 }
 
 def ParquetCompression {
@@ -13,12 +17,20 @@ def ParquetCompression {
 		match self {
 			.Uncompressed => 0 as I32
 			.Snappy => 1 as I32
+			.Gzip => 2 as I32
+			.Lz4 => 5 as I32
+			.Zstd => 6 as I32
+			.Lz4Raw => 7 as I32
 		}
 	}
 
 	pub fun FromThriftCode(code: I32) -> ParquetCompression ! DataFrameError {
 		if code == 0 as I32 { return .Ok(.Uncompressed) }
 		if code == 1 as I32 { return .Ok(.Snappy) }
+		if code == 2 as I32 { return .Ok(.Gzip) }
+		if code == 5 as I32 { return .Ok(.Lz4) }
+		if code == 6 as I32 { return .Ok(.Zstd) }
+		if code == 7 as I32 { return .Ok(.Lz4Raw) }
 		.Err(DataFrameError.ParquetError("unsupported Parquet compression codec"))
 	}
 }
@@ -28,6 +40,10 @@ def ParquetCompression: ToString {
 		match self {
 			.Uncompressed => "UNCOMPRESSED"
 			.Snappy => "SNAPPY"
+			.Gzip => "GZIP"
+			.Lz4 => "LZ4"
+			.Zstd => "ZSTD"
+			.Lz4Raw => "LZ4_RAW"
 		}
 	}
 }
@@ -52,8 +68,10 @@ pub const PQ_REP_REPEATED: I32 = 2 as I32
 
 /// Parquet encodings (`Encoding` in `parquet.thrift`).
 pub const PQ_ENC_PLAIN: I32 = 0 as I32
+pub const PQ_ENC_PLAIN_DICTIONARY: I32 = 2 as I32
 pub const PQ_ENC_RLE: I32 = 3 as I32
 pub const PQ_ENC_BIT_PACKED: I32 = 4 as I32
+pub const PQ_ENC_RLE_DICTIONARY: I32 = 8 as I32
 
 /// Parquet page types (`PageType` in `parquet.thrift`).
 pub const PQ_PAGE_DATA: I32 = 0 as I32
@@ -95,6 +113,8 @@ const PQ_FID_PH_TYPE: I16 = 1 as I16
 const PQ_FID_PH_UNCOMP_SIZE: I16 = 2 as I16
 const PQ_FID_PH_COMP_SIZE: I16 = 3 as I16
 const PQ_FID_PH_DATA_HEADER: I16 = 5 as I16
+const PQ_FID_PH_DICT_HEADER: I16 = 7 as I16
+const PQ_FID_PH_DATA_HEADER_V2: I16 = 8 as I16
 
 const PQ_FID_CM_TYPE: I16 = 1 as I16
 const PQ_FID_CM_ENCODINGS: I16 = 2 as I16
@@ -104,6 +124,8 @@ const PQ_FID_CM_NUM_VALUES: I16 = 5 as I16
 const PQ_FID_CM_UNCOMP_SIZE: I16 = 6 as I16
 const PQ_FID_CM_COMP_SIZE: I16 = 7 as I16
 const PQ_FID_CM_DATA_PAGE_OFFSET: I16 = 9 as I16
+const PQ_FID_CM_DICT_PAGE_OFFSET: I16 = 11 as I16
+const PQ_FID_CM_STATISTICS: I16 = 12 as I16
 
 const PQ_FID_CC_FILE_OFFSET: I16 = 2 as I16
 const PQ_FID_CC_META_DATA: I16 = 3 as I16
@@ -122,6 +144,9 @@ const PQ_FID_FM_CREATED_BY: I16 = 6 as I16
 pub struct ParquetWriteOptions {
 	pub compression: ParquetCompression = .Snappy
 	pub rowGroupSize: I64 = 65536
+	pub enableDictionary: Bool = true
+	pub dictionaryMaxCardinality: I64 = 65536
+	pub writeStatistics: Bool = true
 }
 
 def ParquetWriteOptions {
@@ -134,12 +159,14 @@ def ParquetWriteOptions {
 	}
 }
 
-/// Options controlling Parquet deserialization (column projection and row-group memory limit).
+/// Options controlling Parquet deserialization (column projection, predicate pushdown, and row-group memory limit).
 pub struct ParquetReadOptions {
 	/// Column names to project; an empty list reads all columns in schema order.
 	pub columns: List[String] = []
 	/// Maximum allowed decompressed bytes per row group (`<= 0` disables the limit).
 	pub maxRowGroupBytes: I64 = PARQUET_DEFAULT_MAX_ROW_GROUP_BYTES
+	/// Conjunction (AND) of RowGroup pushdown predicates evaluated against column `Statistics`.
+	pub predicates: List[ParquetPredicate] = []
 }
 
 def ParquetReadOptions {
@@ -152,6 +179,14 @@ def ParquetReadOptions {
 			columns: columns
 			maxRowGroupBytes: PARQUET_DEFAULT_MAX_ROW_GROUP_BYTES
 		}
+	}
+
+	pub fun WithPredicates(predicates: List[ParquetPredicate]) -> ParquetReadOptions {
+		ParquetReadOptions{ predicates: predicates }
+	}
+
+	pub fun ProjectWithPredicates(columns: List[String], predicates: List[ParquetPredicate]) -> ParquetReadOptions {
+		ParquetReadOptions{ columns: columns; predicates: predicates }
 	}
 }
 
@@ -180,6 +215,10 @@ pub struct ParquetColumnMetaData {
 	pub totalUncompressedSize: I64
 	pub totalCompressedSize: I64
 	pub dataPageOffset: I64
+	pub hasDictionaryPageOffset: Bool = false
+	pub dictionaryPageOffset: I64 = 0
+	pub hasStatistics: Bool = false
+	pub statistics: ParquetStatistics = ParquetStatistics{}
 }
 
 /// Decoded Parquet `ColumnChunk`.
@@ -218,8 +257,17 @@ pub struct ParquetPageHeader {
 	pub pageType: I32
 	pub uncompressedPageSize: I32
 	pub compressedPageSize: I32
-	pub hasDataPageHeader: Bool
-	pub dataPageHeader: ParquetDataPageHeader
+	pub hasDataPageHeader: Bool = false
+	pub dataPageHeader: ParquetDataPageHeader = ParquetDataPageHeader{
+		numValues: 0 as I32
+		encoding: 0 as I32
+		defLevelEncoding: 0 as I32
+		repLevelEncoding: 0 as I32
+	}
+	pub hasDictionaryPageHeader: Bool = false
+	pub dictionaryPageHeader: ParquetDictionaryPageHeader = ParquetDictionaryPageHeader{}
+	pub hasDataPageHeaderV2: Bool = false
+	pub dataPageHeaderV2: ParquetDataPageHeaderV2 = ParquetDataPageHeaderV2{}
 }
 
 // --- Pure-Lin Snappy Raw Block Codec ---
@@ -724,6 +772,14 @@ fun WritePageHeader(var w: ThriftWriter, hdr: ParquetPageHeader) {
 		w.WriteI32Field(PQ_FID_DPH_REP_ENCODING, hdr.dataPageHeader.repLevelEncoding)
 		w.EndStruct()
 	}
+	if hdr.hasDictionaryPageHeader {
+		w.WriteFieldHeader(PQ_FID_PH_DICT_HEADER, THRIFT_STRUCT)
+		WriteDictionaryPageHeader(var w, hdr.dictionaryPageHeader)
+	}
+	if hdr.hasDataPageHeaderV2 {
+		w.WriteFieldHeader(PQ_FID_PH_DATA_HEADER_V2, THRIFT_STRUCT)
+		WriteDataPageHeaderV2(var w, hdr.dataPageHeaderV2)
+	}
 	w.EndStruct()
 }
 
@@ -743,6 +799,13 @@ fun WriteColumnMetaData(var w: ThriftWriter, cm: ParquetColumnMetaData) {
 	w.WriteI64Field(PQ_FID_CM_UNCOMP_SIZE, cm.totalUncompressedSize)
 	w.WriteI64Field(PQ_FID_CM_COMP_SIZE, cm.totalCompressedSize)
 	w.WriteI64Field(PQ_FID_CM_DATA_PAGE_OFFSET, cm.dataPageOffset)
+	if cm.hasDictionaryPageOffset {
+		w.WriteI64Field(PQ_FID_CM_DICT_PAGE_OFFSET, cm.dictionaryPageOffset)
+	}
+	if cm.hasStatistics {
+		w.WriteFieldHeader(PQ_FID_CM_STATISTICS, THRIFT_STRUCT)
+		WriteParquetStatistics(var w, cm.statistics)
+	}
 	w.EndStruct()
 }
 
@@ -939,6 +1002,18 @@ fun ReadPageHeader(var r: ThriftReader) -> ParquetPageHeader ! DataFrameError {
 			} else {
 				try r.Skip(fh.fieldType)
 			}
+			7 => if fh.fieldType == THRIFT_STRUCT { // PageHeader.dictionary_page_header
+				hdr.dictionaryPageHeader = try ReadDictionaryPageHeader(var r)
+				hdr.hasDictionaryPageHeader = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			8 => if fh.fieldType == THRIFT_STRUCT { // PageHeader.data_page_header_v2
+				hdr.dataPageHeaderV2 = try ReadDataPageHeaderV2(var r)
+				hdr.hasDataPageHeaderV2 = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
 			_ => try r.Skip(fh.fieldType)
 		}
 	}
@@ -1011,6 +1086,18 @@ fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrame
 			}
 			9 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.data_page_offset
 				cm.dataPageOffset = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			11 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.dictionary_page_offset
+				cm.dictionaryPageOffset = try r.ReadI64()
+				cm.hasDictionaryPageOffset = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			12 => if fh.fieldType == THRIFT_STRUCT { // ColumnMetaData.statistics
+				cm.statistics = try ReadParquetStatistics(var r)
+				cm.hasStatistics = true
 			} else {
 				try r.Skip(fh.fieldType)
 			}
@@ -1164,9 +1251,7 @@ fun ParquetPhysTypeForDType(dt: DataType) -> I32 {
 }
 
 fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U8] {
-	let body: List[U8] = []
-	// Definition levels (OPTIONAL column -> maxDefLevel = 1, bitWidth = 1)
-	let defLevels: List[U32] = []
+	let defLevels = List[U32].WithCapacity(rowCount)
 	var i: I64 = 0
 	for i < rowCount {
 		let r = rowStart + i
@@ -1174,10 +1259,14 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 		i += 1
 	}
 	let rleBytes = EncodeRleHybrid(defLevels, 1)
+	let estCap = 4 + rleBytes.Len() + (match col.dtype {
+		.Int64 | .Float64 => rowCount * 8
+		.Bool => (rowCount + 7) / 8 + 1
+		.Utf8 | .Binary => rowCount * 8
+	})
+	let body = List[U8].WithCapacity(estCap)
 	AppendLeU32(body, rleBytes.Len() as U32)
-	for b in rleBytes {
-		body.Push(b)
-	}
+	AppendBytes(body, rleBytes)
 
 	// PLAIN encoded non-null values
 	match col.dtype {
@@ -1235,11 +1324,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 				if col.validity[r] {
 					let s = raw[r]
 					AppendLeU32(body, s.Len() as U32)
-					var bi: I64 = 0
-					for bi < s.Len() {
-						body.Push(s.ByteAt(bi))
-						bi += 1
-					}
+					AppendStringBytes(body, s)
 				}
 				i += 1
 			}
@@ -1252,9 +1337,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 				if col.validity[r] {
 					let bytes = raw[r]
 					AppendLeU32(body, bytes.Len() as U32)
-					for b in bytes {
-						body.Push(b)
-					}
+					AppendBytes(body, bytes)
 				}
 				i += 1
 			}
@@ -1284,6 +1367,10 @@ pub fun WriteParquet(df: DataFrame) -> List[U8] ! DataFrameError {
 pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] ! DataFrameError {
 	if opts.rowGroupSize <= 0 {
 		return .Err(DataFrameError.InvalidArgument("rowGroupSize must be positive"))
+	}
+	match opts.compression {
+		.Lz4 => return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 compression (codec 5) is read-only; use Lz4Raw (codec 7)"))
+		_ => {}
 	}
 
 	let out: List[U8] = []
@@ -1338,54 +1425,113 @@ pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] !
 		var rgByteSize: I64 = 0
 
 		for col in cols {
-			let dataPageOffset = out.Len()
-			let uncompressedBody = EncodePlainDataPageBody(col, rowStart, rgRows)
-			let compressedBody = match opts.compression {
-				.Uncompressed => uncompressedBody
-				.Snappy => SnappyCompress(uncompressedBody)
-			}
+			let colStats = if opts.writeStatistics { ComputeColumnStatistics(col, rowStart, rgRows) } else { ParquetStatistics{} }
+			let dictOpt = if opts.enableDictionary { TryEncodeDictColumn(col, rowStart, rgRows, opts.dictionaryMaxCardinality) } else { .None }
 
-			let pageHdr = ParquetPageHeader{
-				pageType: PQ_PAGE_DATA
-				uncompressedPageSize: uncompressedBody.Len() as I32
-				compressedPageSize: compressedBody.Len() as I32
-				hasDataPageHeader: true
-				dataPageHeader: ParquetDataPageHeader{
-					numValues: rgRows as I32
-					encoding: PQ_ENC_PLAIN
-					defLevelEncoding: PQ_ENC_RLE
-					repLevelEncoding: PQ_ENC_RLE
+			match dictOpt {
+				.Some(dc) => {
+					let dictPageOffset = out.Len()
+					let compDictBody = try ParquetCompressPage(opts.compression, dc.dictBody)
+					let dictHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DICTIONARY
+						uncompressedPageSize: dc.dictBody.Len() as I32
+						compressedPageSize: compDictBody.Len() as I32
+						hasDictionaryPageHeader: true
+						dictionaryPageHeader: ParquetDictionaryPageHeader{ numValues: dc.dictNumValues; encoding: PQ_ENC_PLAIN; isSorted: false }
+					}
+					var dpw = ThriftWriter.New()
+					WritePageHeader(var dpw, dictHdr)
+					let dictHdrBytes = dpw.Bytes()
+					AppendBytes(out, dictHdrBytes)
+					AppendBytes(out, compDictBody)
+
+					let dataPageOffset = out.Len()
+					let compDataBody = try ParquetCompressPage(opts.compression, dc.dataBody)
+					let pageHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DATA
+						uncompressedPageSize: dc.dataBody.Len() as I32
+						compressedPageSize: compDataBody.Len() as I32
+						hasDataPageHeader: true
+						dataPageHeader: ParquetDataPageHeader{
+							numValues: rgRows as I32
+							encoding: PQ_ENC_RLE_DICTIONARY
+							defLevelEncoding: PQ_ENC_RLE
+							repLevelEncoding: PQ_ENC_RLE
+						}
+					}
+					var pw = ThriftWriter.New()
+					WritePageHeader(var pw, pageHdr)
+					let pageHdrBytes = pw.Bytes()
+					AppendBytes(out, pageHdrBytes)
+					AppendBytes(out, compDataBody)
+
+					let totalUncomp = dictHdrBytes.Len() + dc.dictBody.Len() + pageHdrBytes.Len() + dc.dataBody.Len()
+					let totalComp = dictHdrBytes.Len() + compDictBody.Len() + pageHdrBytes.Len() + compDataBody.Len()
+					rgByteSize += totalUncomp
+
+					let encs: List[I32] = [PQ_ENC_RLE_DICTIONARY, PQ_ENC_PLAIN, PQ_ENC_RLE]
+					let pathList: List[String] = [col.name]
+					let cm = ParquetColumnMetaData{
+						physType: ParquetPhysTypeForDType(col.dtype)
+						encodings: encs
+						pathInSchema: pathList
+						codec: opts.compression.ToThriftCode()
+						numValues: rgRows
+						totalUncompressedSize: totalUncomp
+						totalCompressedSize: totalComp
+						dataPageOffset: dataPageOffset
+						hasDictionaryPageOffset: true
+						dictionaryPageOffset: dictPageOffset
+						hasStatistics: opts.writeStatistics
+						statistics: colStats
+					}
+					chunks.Push(ParquetColumnChunk{ fileOffset: dictPageOffset; hasMetaData: true; metaData: cm })
+				}
+				.None => {
+					let dataPageOffset = out.Len()
+					let uncompressedBody = EncodePlainDataPageBody(col, rowStart, rgRows)
+					let compressedBody = try ParquetCompressPage(opts.compression, uncompressedBody)
+
+					let pageHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DATA
+						uncompressedPageSize: uncompressedBody.Len() as I32
+						compressedPageSize: compressedBody.Len() as I32
+						hasDataPageHeader: true
+						dataPageHeader: ParquetDataPageHeader{
+							numValues: rgRows as I32
+							encoding: PQ_ENC_PLAIN
+							defLevelEncoding: PQ_ENC_RLE
+							repLevelEncoding: PQ_ENC_RLE
+						}
+					}
+
+					var pw = ThriftWriter.New()
+					WritePageHeader(var pw, pageHdr)
+					let pageHdrBytes = pw.Bytes()
+					AppendBytes(out, pageHdrBytes)
+					AppendBytes(out, compressedBody)
+
+					let totalUncomp = pageHdrBytes.Len() + uncompressedBody.Len()
+					let totalComp = pageHdrBytes.Len() + compressedBody.Len()
+					rgByteSize += totalUncomp
+
+					let encs: List[I32] = [PQ_ENC_PLAIN, PQ_ENC_RLE]
+					let pathList: List[String] = [col.name]
+					let cm = ParquetColumnMetaData{
+						physType: ParquetPhysTypeForDType(col.dtype)
+						encodings: encs
+						pathInSchema: pathList
+						codec: opts.compression.ToThriftCode()
+						numValues: rgRows
+						totalUncompressedSize: totalUncomp
+						totalCompressedSize: totalComp
+						dataPageOffset: dataPageOffset
+						hasStatistics: opts.writeStatistics
+						statistics: colStats
+					}
+					chunks.Push(ParquetColumnChunk{ fileOffset: dataPageOffset; hasMetaData: true; metaData: cm })
 				}
 			}
-
-			var pw = ThriftWriter.New()
-			WritePageHeader(var pw, pageHdr)
-			let pageHdrBytes = pw.Bytes()
-
-			for b in pageHdrBytes {
-				out.Push(b)
-			}
-			for b in compressedBody {
-				out.Push(b)
-			}
-
-			let totalUncomp = pageHdrBytes.Len() + uncompressedBody.Len()
-			let totalComp = pageHdrBytes.Len() + compressedBody.Len()
-			rgByteSize += totalUncomp
-
-			let encs: List[I32] = [PQ_ENC_PLAIN, PQ_ENC_RLE]
-			let pathList: List[String] = [col.name]
-			let cm = ParquetColumnMetaData{
-				physType: ParquetPhysTypeForDType(col.dtype)
-				encodings: encs
-				pathInSchema: pathList
-				codec: opts.compression.ToThriftCode()
-				numValues: rgRows
-				totalUncompressedSize: totalUncomp
-				totalCompressedSize: totalComp
-				dataPageOffset: dataPageOffset
-			}
-			chunks.Push(ParquetColumnChunk{ fileOffset: dataPageOffset; hasMetaData: true; metaData: cm })
 		}
 
 		rowGroups.Push(ParquetRowGroup{ columns: chunks; totalByteSize: rgByteSize; numRows: rgRows })
@@ -1488,14 +1634,21 @@ fun BuildSeriesFromParquetBuilder(b: ParquetColumnBuilder) -> Series {
 }
 
 /// Decodes a standard Apache Parquet file buffer into a `DataFrame`.
-/// Supports UNCOMPRESSED and SNAPPY codecs, PLAIN encoding, RLE/Bit-Packing definition levels,
-/// nullable and required columns, and multi-row-group files.
+/// Supports UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW (and read-only legacy LZ4),
+/// PLAIN and RLE_DICTIONARY/PLAIN_DICTIONARY encodings, DATA_PAGE and DATA_PAGE_V2,
+/// RLE/Bit-Packing definition levels, nullable and required columns, and multi-row-group files.
 pub fun ReadParquet(data: List[U8]) -> DataFrame ! DataFrameError {
 	ReadParquetWith(data, ParquetReadOptions.Default())
 }
 
-/// Decodes an Apache Parquet file buffer with optional column projection and row-group memory limits.
+/// Decodes an Apache Parquet file buffer with optional column projection, predicate pushdown, and row-group memory limits.
 pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame ! DataFrameError {
+	let res = try ReadParquetWithStats(data, opts)
+	.Ok(res.frame)
+}
+
+/// Decodes an Apache Parquet file buffer with options and returns both the `DataFrame` and RowGroup pruning statistics.
+pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> ParquetReadResult ! DataFrameError {
 	let meta = try ReadParquetMetaData(data)
 	if meta.schema.Len() == 0 {
 		return .Err(DataFrameError.ParquetError("Parquet file has empty schema"))
@@ -1515,7 +1668,20 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 	}
 
 	let ncols = leafSchemas.Len()
-	if ncols == 0 { return .Ok(DataFrame.Empty()) }
+	if ncols == 0 {
+		return .Ok(ParquetReadResult{
+			frame: DataFrame.Empty()
+			stats: ParquetReadStats{
+				totalRowGroups: meta.rowGroups.Len()
+				readRowGroups: 0
+				skippedRowGroups: 0
+				totalRowsInFile: meta.numRows
+				rowsRead: 0
+			}
+		})
+	}
+
+	try ValidateParquetPredicates(opts.predicates, leafIndexByName)
 
 	// Determine projected column indices (empty opts.columns => read all columns)
 	let selectedLeafCols: List[I64] = []
@@ -1549,7 +1715,7 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 		bi += 1
 	}
 
-	// Decode only projected column chunks per row group, enforcing row-group memory limit
+	// Validate file & row-group metadata invariants before decoding
 	let dataEndLimit = data.Len() - PARQUET_FOOTER_TRAILER_BYTES
 	if meta.numRows < 0 {
 		return .Err(DataFrameError.ParquetError("negative num_rows in Parquet file metadata"))
@@ -1567,10 +1733,21 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 	if totalRowGroupRows != meta.numRows {
 		return .Err(DataFrameError.ParquetError("Parquet row group row counts do not match file num_rows"))
 	}
+
+	var readRowGroups: I64 = 0
+	var skippedRowGroups: I64 = 0
+	var rowsRead: I64 = 0
+
 	for rg in meta.rowGroups {
 		if rg.columns.Len() != ncols {
 			return .Err(DataFrameError.ParquetError("row group column count does not match schema"))
 		}
+		if ShouldSkipRowGroup(rg, leafSchemas, leafIndexByName, opts.predicates) {
+			skippedRowGroups += 1
+			continue
+		}
+		readRowGroups += 1
+		rowsRead += rg.numRows
 		if opts.maxRowGroupBytes > 0 && rg.totalByteSize > opts.maxRowGroupBytes {
 			return .Err(DataFrameError.ParquetError("Parquet row group exceeds maxRowGroupBytes limit"))
 		}
@@ -1594,15 +1771,13 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 			if cm.totalCompressedSize < 0 || cm.totalUncompressedSize < 0 {
 				return .Err(DataFrameError.ParquetError("negative size in column chunk metadata"))
 			}
-			// Flat schema: each column chunk stores exactly one value per row group row.
 			if targetVals != rg.numRows {
 				return .Err(DataFrameError.ParquetError("column chunk num_values does not match row group num_rows"))
 			}
 
 			if targetVals > 0 {
-				let pageOffset = cm.dataPageOffset
-				// Bound page iteration to this column chunk (file_offset when it precedes the data pages, e.g. dictionary pages).
-				let chunkStart = if chunk.fileOffset >= 4 && chunk.fileOffset <= pageOffset { chunk.fileOffset } else { pageOffset }
+				let startOffset = if cm.hasDictionaryPageOffset && cm.dictionaryPageOffset >= 4 && cm.dictionaryPageOffset < cm.dataPageOffset { cm.dictionaryPageOffset } else { cm.dataPageOffset }
+				let chunkStart = if chunk.fileOffset >= 4 && chunk.fileOffset <= startOffset { chunk.fileOffset } else { startOffset }
 				var chunkEnd = dataEndLimit
 				if cm.totalCompressedSize > 0 {
 					if chunkStart > dataEndLimit || cm.totalCompressedSize > dataEndLimit - chunkStart {
@@ -1610,11 +1785,12 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 					}
 					chunkEnd = chunkStart + cm.totalCompressedSize
 				}
-				var pagePos = pageOffset
+				var pagePos = startOffset
 				if pagePos < 4 || pagePos >= chunkEnd {
 					return .Err(DataFrameError.ParquetError("column chunk data_page_offset out of bounds"))
 				}
 
+				var dict = ParquetDictionary{}
 				var valuesRead: I64 = 0
 				for valuesRead < targetVals {
 					if pagePos >= chunkEnd {
@@ -1628,90 +1804,131 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 					if compSize < 0 || uncompSize < 0 || bodyStart + compSize > chunkEnd {
 						return .Err(DataFrameError.ParquetError("Parquet page body exceeds column chunk bounds"))
 					}
-
-					if pageHdr.pageType != PQ_PAGE_DATA {
-						// Skip non-data pages (e.g. index pages) while ensuring forward progress.
-						if bodyStart + compSize <= pagePos {
-							return .Err(DataFrameError.ParquetError("non-progressing Parquet page in column chunk"))
-						}
-						pagePos = bodyStart + compSize
-						continue
-					}
-					if !pageHdr.hasDataPageHeader {
-						return .Err(DataFrameError.ParquetError("DATA_PAGE missing DataPageHeader"))
-					}
-					let dph = pageHdr.dataPageHeader
-					if dph.encoding != PQ_ENC_PLAIN {
-						return .Err(DataFrameError.ParquetError("unsupported Parquet data page encoding (expected PLAIN)"))
-					}
-					let pageNumValues = dph.numValues as I64
-					if pageNumValues < 0 {
-						return .Err(DataFrameError.ParquetError("negative num_values in DataPageHeader"))
-					}
 					if bodyStart + compSize <= pagePos {
 						return .Err(DataFrameError.ParquetError("non-progressing Parquet page in column chunk"))
 					}
-					if pageNumValues > targetVals - valuesRead {
-						return .Err(DataFrameError.ParquetError("data page num_values exceeds column chunk num_values"))
-					}
 
-					rgDecodedBytes += uncompSize
-					if opts.maxRowGroupBytes > 0 && rgDecodedBytes > opts.maxRowGroupBytes {
-						return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
-					}
-
-					// Zero-copy view for UNCOMPRESSED pages; range decompress for SNAPPY pages
-					var pageBuf = data
-					var pageStart = bodyStart
-					var pageEnd = bodyStart + compSize
-					match codec {
-						.Uncompressed => {
-							if compSize != uncompSize {
-								return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+					if pageHdr.pageType == PQ_PAGE_DICTIONARY {
+						if !pageHdr.hasDictionaryPageHeader {
+							return .Err(DataFrameError.ParquetError("DICTIONARY_PAGE missing DictionaryPageHeader"))
+						}
+						let dh = pageHdr.dictionaryPageHeader
+						if dh.encoding != PQ_ENC_PLAIN && dh.encoding != PQ_ENC_PLAIN_DICTIONARY {
+							return .Err(DataFrameError.ParquetError("unsupported dictionary page encoding"))
+						}
+						if opts.maxRowGroupBytes > 0 && uncompSize > opts.maxRowGroupBytes - rgDecodedBytes {
+							return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
+						}
+						rgDecodedBytes += uncompSize
+						var dictBuf = data
+						var dictStart = bodyStart
+						var dictEnd = bodyStart + compSize
+						match codec {
+							.Uncompressed => {
+								if compSize != uncompSize {
+									return .Err(DataFrameError.ParquetError("decompressed dictionary page size does not match PageHeader"))
+								}
+							}
+							_ => {
+								let decomp = try ParquetDecompressPageRange(codec, data, bodyStart, compSize, uncompSize, uncompSize)
+								dictBuf = decomp
+								dictStart = 0
+								dictEnd = decomp.Len()
 							}
 						}
-						.Snappy => {
-							let decomp = try SnappyDecompressRange(data, bodyStart, bodyStart + compSize)
-							if decomp.Len() != uncompSize {
-								return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+						dict = try DecodeDictionaryPage(dictBuf, dictStart, dictEnd, schemaElem.physType, builder.dtype, dh.numValues as I64)
+						pagePos = bodyStart + compSize
+						continue
+					}
+
+					if pageHdr.pageType == PQ_PAGE_DATA {
+						if !pageHdr.hasDataPageHeader {
+							return .Err(DataFrameError.ParquetError("DATA_PAGE missing DataPageHeader"))
+						}
+						let dph = pageHdr.dataPageHeader
+						let isPlain = dph.encoding == PQ_ENC_PLAIN
+						let isDict = dph.encoding == PQ_ENC_RLE_DICTIONARY || dph.encoding == PQ_ENC_PLAIN_DICTIONARY
+						if !isPlain && !isDict {
+							return .Err(DataFrameError.ParquetError("unsupported Parquet data page encoding"))
+						}
+						let pageNumValues = dph.numValues as I64
+						if pageNumValues < 0 {
+							return .Err(DataFrameError.ParquetError("negative num_values in DataPageHeader"))
+						}
+						if pageNumValues > targetVals - valuesRead {
+							return .Err(DataFrameError.ParquetError("data page num_values exceeds column chunk num_values"))
+						}
+						if opts.maxRowGroupBytes > 0 && uncompSize > opts.maxRowGroupBytes - rgDecodedBytes {
+							return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
+						}
+						rgDecodedBytes += uncompSize
+
+						var pageBuf = data
+						var pageStart = bodyStart
+						var pageEnd = bodyStart + compSize
+						match codec {
+							.Uncompressed => {
+								if compSize != uncompSize {
+									return .Err(DataFrameError.ParquetError("decompressed page size does not match PageHeader"))
+								}
 							}
-							pageBuf = decomp
-							pageStart = 0
-							pageEnd = decomp.Len()
+							_ => {
+								let decomp = try ParquetDecompressPageRange(codec, data, bodyStart, compSize, uncompSize, uncompSize)
+								pageBuf = decomp
+								pageStart = 0
+								pageEnd = decomp.Len()
+							}
 						}
+
+						let validStart = builder.validity.Len()
+						var valOffset = pageStart
+						if isOptional {
+							if dph.defLevelEncoding != PQ_ENC_RLE {
+								return .Err(DataFrameError.ParquetError("unsupported definition level encoding (expected RLE)"))
+							}
+							if pageEnd - pageStart < 4 {
+								return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
+							}
+							let defByteLen = match bits.ReadU32LE(pageBuf.AsSlice(), pageStart) {
+								.Some(v) => v as I64
+								.None => return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
+							}
+							if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
+								return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
+							}
+							try DecodeRleHybridBoolRangeInto(builder.validity, pageBuf, pageStart + 4, pageStart + 4 + defByteLen, pageNumValues)
+							valOffset = pageStart + 4 + defByteLen
+						} else {
+							var vi: I64 = 0
+							for vi < pageNumValues {
+								builder.validity.Push(true)
+								vi += 1
+							}
+						}
+
+						if isPlain {
+							try DecodePlainValuesIntoBuilder(builder, pageBuf, valOffset, pageEnd, schemaElem.physType, validStart, pageNumValues)
+						} else {
+							try DecodeDictIndicesIntoBuilder(builder, dict, pageBuf, valOffset, pageEnd, validStart, pageNumValues)
+						}
+
+						valuesRead += pageNumValues
+						pagePos = bodyStart + compSize
+						continue
 					}
 
-					// Decode definition levels directly into builder.validity
-					let validStart = builder.validity.Len()
-					var valOffset = pageStart
-					if isOptional {
-						if dph.defLevelEncoding != PQ_ENC_RLE {
-							return .Err(DataFrameError.ParquetError("unsupported definition level encoding (expected RLE)"))
+					if pageHdr.pageType == PQ_PAGE_DATA_V2 {
+						if opts.maxRowGroupBytes > 0 && uncompSize > opts.maxRowGroupBytes - rgDecodedBytes {
+							return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
 						}
-						if pageEnd - pageStart < 4 {
-							return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
-						}
-						let defByteLen = match bits.ReadU32LE(pageBuf.AsSlice(), pageStart) {
-							.Some(v) => v as I64
-							.None => return .Err(DataFrameError.ParquetError("truncated definition level length prefix"))
-						}
-						if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
-							return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
-						}
-						try DecodeRleHybridBoolRangeInto(builder.validity, pageBuf, pageStart + 4, pageStart + 4 + defByteLen, pageNumValues)
-						valOffset = pageStart + 4 + defByteLen
-					} else {
-						var vi: I64 = 0
-						for vi < pageNumValues {
-							builder.validity.Push(true)
-							vi += 1
-						}
+						rgDecodedBytes += uncompSize
+						let decodedVals = try DecodeDataPageV2IntoBuilder(builder, dict, schemaElem, isOptional, codec, pageHdr, data, bodyStart, compSize, uncompSize, targetVals - valuesRead)
+						valuesRead += decodedVals
+						pagePos = bodyStart + compSize
+						continue
 					}
 
-					// Decode PLAIN values directly into typed builder arrays (zero Scalar boxing)
-					try DecodePlainValuesIntoBuilder(builder, pageBuf, valOffset, pageEnd, schemaElem.physType, validStart, pageNumValues)
-
-					valuesRead += pageNumValues
+					// Skip non-data pages (e.g. index pages) while ensuring forward progress.
 					pagePos = bodyStart + compSize
 				}
 			}
@@ -1726,7 +1943,17 @@ pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame !
 		outSeries.Push(BuildSeriesFromParquetBuilder(builders[bi]))
 		bi += 1
 	}
-	DataFrame.New(outSeries)
+	let frame = try DataFrame.New(outSeries)
+	.Ok(ParquetReadResult{
+		frame: frame
+		stats: ParquetReadStats{
+			totalRowGroups: meta.rowGroups.Len()
+			readRowGroups: readRowGroups
+			skippedRowGroups: skippedRowGroups
+			totalRowsInFile: meta.numRows
+			rowsRead: rowsRead
+		}
+	})
 }
 
 fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8], startPos: I64, endPos: I64, physType: I32, validStart: I64, count: I64) -> Unit ! DataFrameError {
@@ -1777,6 +2004,7 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 
 	if physType == PQ_TYPE_INT64 {
 		let out = dest.int64Data
+		out.Reserve(count)
 		var i: I64 = 0
 		for i < count {
 			if !valid[validStart + i] {
@@ -1821,6 +2049,7 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 
 	if physType == PQ_TYPE_DOUBLE {
 		let out = dest.float64Data
+		out.Reserve(count)
 		var i: I64 = 0
 		for i < count {
 			if !valid[validStart + i] {

@@ -1,0 +1,154 @@
+//! Pure-Lin Parquet page compression and bounded decompression codecs
+//! (`UNCOMPRESSED`, `SNAPPY`, `GZIP` RFC 1952, `ZSTD`, `LZ4_RAW`, and read-only legacy Hadoop `LZ4`).
+
+import core.bits
+import gzip
+import lz4
+import zstd_pure
+
+/// Compresses a Parquet page payload using `codec`.
+/// Legacy Hadoop `LZ4` (codec 5) is deprecated and read-only; writers should use `Lz4Raw` (codec 7).
+pub fun ParquetCompressPage(codec: ParquetCompression, src: List[U8]) -> List[U8] ! DataFrameError {
+	match codec {
+		.Uncompressed => .Ok(src)
+		.Snappy => .Ok(SnappyCompress(src))
+		.Gzip => .Ok(gzip.GzipCompress(src))
+		.Zstd => .Ok(zstd_pure.Compress(src))
+		.Lz4Raw => .Ok(lz4.CompressBlock(src))
+		.Lz4 => .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 compression (codec 5) is read-only; use Lz4Raw (codec 7)"))
+	}
+}
+
+fun CopySliceToList(src: List[U8], start: I64, length: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(length)
+	if length > 0 {
+		out.AppendSlice(src.AsSlice()[start..start + length])
+	}
+	out
+}
+
+/// Decompresses a Parquet page payload slice `data[start .. start + compSize]` with a strict
+/// pre-allocation and incremental output cap `maxBytes`, verifying the decoded length equals `uncompSize`.
+pub fun ParquetDecompressPageRange(codec: ParquetCompression, data: List[U8], start: I64, compSize: I64, uncompSize: I64, maxBytes: I64) -> List[U8] ! DataFrameError {
+	if compSize < 0 || uncompSize < 0 || start < 0 || start + compSize > data.Len() {
+		return .Err(DataFrameError.ParquetError("Parquet page range out of bounds"))
+	}
+	if maxBytes >= 0 && uncompSize > maxBytes {
+		return .Err(DataFrameError.ParquetError("Parquet page uncompressed size exceeds maxRowGroupBytes limit"))
+	}
+	// Cap decompression at `uncompSize` (already <= `maxBytes`) to defeat forged-header bombs.
+	let limit = uncompSize
+
+	match codec {
+		.Uncompressed => {
+			if compSize != uncompSize {
+				return .Err(DataFrameError.ParquetError("uncompressed page size does not match PageHeader"))
+			}
+			.Ok(CopySliceToList(data, start, compSize))
+		}
+		.Snappy => {
+			let decomp = try SnappyDecompressRangeWithLimit(data, start, start + compSize, limit)
+			if decomp.Len() != uncompSize {
+				return .Err(DataFrameError.ParquetError("Snappy decompressed page size does not match PageHeader"))
+			}
+			.Ok(decomp)
+		}
+		.Gzip => {
+			let comp = CopySliceToList(data, start, compSize)
+			let decomp = match gzip.GzipDecompressWithLimit(comp, limit) {
+				.Ok(b) => b
+				.Err(msg) => return .Err(DataFrameError.ParquetError("GZIP page decompression failed: " + msg))
+			}
+			if decomp.Len() != uncompSize {
+				return .Err(DataFrameError.ParquetError("GZIP decompressed page size does not match PageHeader"))
+			}
+			.Ok(decomp)
+		}
+		.Zstd => {
+			let comp = CopySliceToList(data, start, compSize)
+			let decomp = match zstd_pure.DecompressWithLimit(comp, limit) {
+				.Ok(b) => b
+				.Err(e) => return .Err(DataFrameError.ParquetError("ZSTD page decompression failed: " + e.ToString()))
+			}
+			if decomp.Len() != uncompSize {
+				return .Err(DataFrameError.ParquetError("ZSTD decompressed page size does not match PageHeader"))
+			}
+			.Ok(decomp)
+		}
+		.Lz4Raw => {
+			if uncompSize == 0 && compSize == 0 {
+				let empty: List[U8] = []
+				return .Ok(empty)
+			}
+			let comp = CopySliceToList(data, start, compSize)
+			let decomp = match lz4.DecompressBlock(comp, limit) {
+				.Ok(b) => b
+				.Err(e) => return .Err(DataFrameError.ParquetError("LZ4_RAW page decompression failed: " + e.ToString()))
+			}
+			if decomp.Len() != uncompSize {
+				return .Err(DataFrameError.ParquetError("LZ4_RAW decompressed page size does not match PageHeader"))
+			}
+			.Ok(decomp)
+		}
+		.Lz4 => {
+			let decomp = try DecompressHadoopLz4Range(data, start, start + compSize, limit)
+			if decomp.Len() != uncompSize {
+				return .Err(DataFrameError.ParquetError("legacy LZ4 decompressed page size does not match PageHeader"))
+			}
+			.Ok(decomp)
+		}
+	}
+}
+
+/// Read-only decoder for deprecated Hadoop `Lz4Codec` framed streams (`CompressionCodec.LZ4 = 5`).
+/// Format: repeated blocks `[u32be blockUncompLen]` followed by sub-blocks `[u32be subCompLen][raw LZ4 block]`.
+fun DecompressHadoopLz4Range(data: List[U8], start: I64, end: I64, maxBytes: I64) -> List[U8] ! DataFrameError {
+	if maxBytes < 0 {
+		return .Err(DataFrameError.ParquetError("invalid legacy LZ4 decompression limit"))
+	}
+	let out = List[U8].WithCapacity(if maxBytes < 4096 { maxBytes } else { 4096 })
+	var pos = start
+	for pos < end {
+		if pos + 4 > end {
+			return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 block uncompressed length"))
+		}
+		let blockUncompLen = match bits.ReadU32BE(data.AsSlice(), pos) {
+			.Some(v) => v as I64
+			.None => return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 block uncompressed length"))
+		}
+		pos += 4
+		if blockUncompLen < 0 || blockUncompLen > maxBytes - out.Len() {
+			return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 block exceeds decompression limit"))
+		}
+		var producedInBlock: I64 = 0
+		for producedInBlock < blockUncompLen {
+			if pos + 4 > end {
+				return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 sub-block compressed length"))
+			}
+			let subCompLen = match bits.ReadU32BE(data.AsSlice(), pos) {
+				.Some(v) => v as I64
+				.None => return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 sub-block compressed length"))
+			}
+			pos += 4
+			if subCompLen < 0 || pos + subCompLen > end {
+				return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 sub-block payload"))
+			}
+			let remInBlock = blockUncompLen - producedInBlock
+			let comp = CopySliceToList(data, pos, subCompLen)
+			pos += subCompLen
+			let chunk = match lz4.DecompressBlock(comp, remInBlock) {
+				.Ok(b) => b
+				.Err(e) => return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 decompression failed: " + e.ToString()))
+			}
+			if chunk.Len() == 0 && remInBlock > 0 {
+				return .Err(DataFrameError.ParquetError("non-progressing legacy Hadoop LZ4 sub-block"))
+			}
+			if chunk.Len() > remInBlock {
+				return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 sub-block exceeded block length"))
+			}
+			AppendBytes(out, chunk)
+			producedInBlock += chunk.Len()
+		}
+	}
+	.Ok(out)
+}

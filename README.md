@@ -1,6 +1,8 @@
 # dataframe
 
-Pure-Lin (`[pure]`) columnar `Series`, `DataFrame`, CSV/NDJSON codecs, and Apache Parquet reader/writer with zero external dependencies and zero FFI.
+Pure-Lin (`[pure]`) columnar `Series`, `DataFrame`, CSV/NDJSON codecs, and Apache Parquet Pro reader/writer with zero FFI and pure-Lin compression dependencies (`gzip`, `zstd-pure`, `lz4`).
+
+[中文文档](README.zh-CN.md)
 
 ## Features
 
@@ -13,20 +15,22 @@ Pure-Lin (`[pure]`) columnar `Series`, `DataFrame`, CSV/NDJSON codecs, and Apach
   - Grouping & joins: `GroupBy` + `Agg` (`Count`, `Sum`, `Mean`, `Min`, `Max`), `InnerJoin` / `InnerJoinOn`, `LeftJoin` / `LeftJoinOn`.
   - Diagnostics: two-pass unboxed `Describe()` summary table and aligned ASCII box formatter `ToTableString()`.
   - Built-in **CSV** (`FromCsv` / `ToCsv` with RFC 4180 quoting and automatic type inference) and **NDJSON** (`FromJsonLines` / `ToJsonLines`).
-- **Pure-Lin Apache Parquet Reader & Writer** (`src/thrift.lin`, `src/parquet.lin`, `src/wire.lin`):
+- **Pure-Lin Apache Parquet Pro Reader & Writer** (`src/thrift.lin`, `src/parquet.lin`, `src/parquet_codec.lin`, `src/parquet_dict.lin`, `src/parquet_v2.lin`, `src/parquet_stats.lin`, `src/parquet_pushdown.lin`, `src/wire.lin`):
   - Full **Apache Thrift Compact Protocol** (`TCompactProtocol`) encoder & decoder (ZigZag varints, field delta encoding, nested structs, lists, maps, doubles, booleans, binary, forward-compatible unknown field skipping with a 64-level depth guard).
-  - Standard `PAR1` header/footer, `FileMetaData`, `SchemaElement`, `RowGroup`, `ColumnChunk`, `ColumnMetaData`, `PageHeader` (`DATA_PAGE`), decoded via field-ID match dispatch and zero-copy footer/page views.
-  - **RLE/Bit-Packing Hybrid** codec for nullable definition levels (decoded directly into the validity bitmap).
-  - **PLAIN** encoding for `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and `BYTE_ARRAY` (`UTF8` / `Binary`), decoded directly into typed column builders (no intermediate `Scalar` boxing).
-  - **UNCOMPRESSED** and pure-Lin **Snappy** raw block compression (`SnappyCompress` / `SnappyDecompress`), plus multi-row-group support.
-  - `FromParquetWith` / `ParquetReadOptions` for column projection and per-row-group decompressed memory limits (`maxRowGroupBytes`, default 256 MiB).
+  - Standard `PAR1` header/footer, `FileMetaData`, `SchemaElement`, `RowGroup`, `ColumnChunk`, `ColumnMetaData`, `PageHeader` (`DATA_PAGE`, `DICTIONARY_PAGE`, `DATA_PAGE_V2`, `INDEX_PAGE`), decoded via field-ID match dispatch.
+  - **Compression codecs**: `Uncompressed` (`0`), `Snappy` (`1`), `Gzip` (`2`, RFC 1952 via `lin-community/gzip`), `Zstd` (`6`, via `lin-community/zstd-pure`), `Lz4Raw` (`7`, raw block via `lin-community/lz4`), plus read-only compatibility for legacy Hadoop `Lz4` (`5`). Every decoder uses bounded decompression caps (`maxRowGroupBytes`) to reject decompression bombs before allocation.
+  - **`RLE_DICTIONARY`** (and legacy `PLAIN_DICTIONARY` read compatibility): automatic low-cardinality dictionary encoding/decoding across `Utf8`, `Binary`, `Int64`, `Float64` (plus `INT32` / `FLOAT` on read), achieving 5x–20x smaller payloads on low-cardinality string columns.
+  - **`DATA_PAGE_V2`** read support (uncompressed repetition/definition levels with optionally compressed `PLAIN` or `RLE_DICTIONARY` payloads).
+  - **RowGroup `Statistics` & Predicate Pushdown**: writes canonical `min_value`, `max_value`, and `null_count` per column chunk; read-side `ParquetPredicate` (`Eq`, `NotEq`, `Lt`, `LtEq`, `Gt`, `GtEq`, `IsNull`, `IsNotNull`) skips irrelevant RowGroups before decompression, with pruning stats via `FromParquetWithStats` / `ReadParquetWithStats`.
+  - **PLAIN** encoding for `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, and `BYTE_ARRAY` (`UTF8` / `Binary`), plus **RLE/Bit-Packing Hybrid** definition levels decoded directly into typed column builders.
+  - `FromParquetWith` / `ParquetReadOptions` for column projection, predicate pushdown, and per-row-group decompressed memory limits (`maxRowGroupBytes`, default 256 MiB).
 
 ## Quick Start
 
 ```lin
 import dataframe
 
-let df = try dataframe.DataFrame.FromCsv("dept,amount\neng,100.0\nsales,50.0\neng,200.0\n")
+let df = try dataframe.DataFrame.FromCsv("id,dept,amount\n1,eng,100.0\n2,sales,50.0\n3,eng,200.0\n")
 let gb = try df.GroupBy(["dept"])
 let summary = try gb.Agg([
 	dataframe.AggSpec.Count("amount", "n"),
@@ -35,37 +39,59 @@ let summary = try gb.Agg([
 ])
 Println(summary.ToTableString())
 
-// Round-trip via standard Snappy-compressed Apache Parquet
-let parquetBytes = try summary.ToParquet()
-let loaded = try dataframe.DataFrame.FromParquet(parquetBytes)
+// Write Parquet with Zstd compression, RLE_DICTIONARY, and RowGroup Statistics
+let pqBytes = try df.ToParquetWith(dataframe.ParquetWriteOptions{
+	compression: .Zstd
+	rowGroupSize: 10000
+	enableDictionary: true
+	writeStatistics: true
+})
+let loaded = try dataframe.DataFrame.FromParquet(pqBytes)
 
-// Project only selected columns and cap per-row-group decompressed bytes
-let idOnly = try dataframe.DataFrame.FromParquetWith(
-	parquetBytes,
-	dataframe.ParquetReadOptions.Project(["dept", "n"]),
+// Column projection + RowGroup Predicate Pushdown with skip diagnostics
+let opts = dataframe.ParquetReadOptions.ProjectWithPredicates(
+	["dept", "amount"],
+	[dataframe.ParquetPredicate.GtEq("id", .Int64(2))],
 )
+let res = try dataframe.DataFrame.FromParquetWithStats(pqBytes, opts)
+Println(res.frame.ToTableString())
 ```
 
-## Benchmarks
+## Performance Baselines
 
-```bash
-lin bench . --samples 5 --format table
-```
+Measured with isolated `Lin 0.20.2` (`aarch64-macos`) via `lin bench . --samples 5 --time 200ms`:
 
-Benchmark cases cover 100k-row `Series.Sum`, `DataFrame.Slice`, `DataFrame.FilterByMask`, 10k-row `GroupBy.Agg`, `SortBy`, `ToCsv`, and Snappy/column-projected Parquet decoding (`src/dataframe_bench_test.lin`).
+| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSeriesSum100k` | 1.3 ms | 1.2 ms | 590.7 MB/s | 0 B | 0 |
+| `BenchDataFrameSlice10k` | 2.1 ms | 2.0 ms | 107.7 MB/s | 264.8 KB | 26 |
+| `BenchDataFrameGroupByAgg10k` | 18.9 ms | 20.5 ms | 12.1 MB/s | 885.8 KB | 20,205 |
+| `BenchDataFrameSort10k` | 7.7 ms | 7.7 ms | 29.8 MB/s | 776.8 KB | 54 |
+| `BenchParquetReadSnappy10k` | 7.7 ms | 8.3 ms | 5.3 MB/s | 1.0 MB | 278 |
+| `BenchParquetProjectedRead10k` | 4.7 ms | 5.0 ms | 8.7 MB/s | 423.0 KB | 139 |
+| `BenchDataFrameFilterByMask100k` | 5.9 ms | 6.0 ms | 388.0 MB/s | 660.3 KB | 26 |
+| `BenchDataFrameToCsv10k` | 5.0 ms | 4.9 ms | 45.3 MB/s | 256.0 KB | 14 |
+| `BenchParquetWriteZstd100k` | 488.2 ms | 497.5 ms | 5.5 MB/s | 31.8 MB | 1,619 |
+| `BenchParquetReadDict100k` | 110.0 ms | 109.6 ms | 2.3 MB/s | 12.2 MB | 1,245 |
+| `BenchParquetPushdownSkip` | 6.1 ms | 6.4 ms | 46.4 MB/s | 623.9 KB | 1,491 |
+| `BenchSnappyVsZstd` | 70.5 ms | 71.6 ms | 7.6 MB/s | 5.3 MB | 718 |
 
 ## Development
 
 ```bash
+lin fetch .
 lin fmt --check .
 lin check --deny-warnings .
-lin test --no-cache .
-lin bench . --samples 5
+lin test --no-cache -v .
+lin test --no-cache --race -v .
+lin bench . --samples 5 --time 200ms
 ```
 
 ## Known Limitations
 
-- **Parquet encoding & compression**: the reader supports only PLAIN-encoded data pages with UNCOMPRESSED or SNAPPY compression; dictionary-encoded data pages (the default output of pyarrow/pandas) cannot be read.
+- **Flat column model**: Parquet reader/writer targets flat tabular schemas; nested Dremel `LIST`, `MAP`, and `STRUCT` repetition levels are not implemented.
+- **Pure-Lin compression dependencies**: `dataframe` depends on 3 pure-Lin registry compression packages (`lin-community/gzip`, `lin-community/zstd-pure`, `lin-community/lz4`) while remaining 100% `[pure]` with zero FFI.
+- **RowGroup-level pushdown**: `ParquetPredicate` prunes entire RowGroups via column `Statistics` (`min_value` / `max_value` / `null_count`); surviving RowGroups may still include non-matching rows and can be refined with `DataFrame.Filter` / `FilterByMask`.
 
 ## License
 

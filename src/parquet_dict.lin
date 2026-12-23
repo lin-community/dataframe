@@ -1,0 +1,575 @@
+//! Parquet `RLE_DICTIONARY` (and legacy `PLAIN_DICTIONARY`) encoding and decoding.
+
+import core.bits
+
+// Apache Parquet `DictionaryPageHeader` Thrift Compact field IDs.
+const PQ_FID_DICT_NUM_VALUES: I16 = 1 as I16
+const PQ_FID_DICT_ENCODING: I16 = 2 as I16
+const PQ_FID_DICT_IS_SORTED: I16 = 3 as I16
+
+/// Decoded Parquet `DictionaryPageHeader` (`parquet.thrift`).
+pub struct ParquetDictionaryPageHeader {
+	pub numValues: I32 = 0 as I32
+	pub encoding: I32 = PQ_ENC_PLAIN
+	pub isSorted: Bool = false
+}
+
+/// Decoded in-memory dictionary table for a single Parquet column chunk.
+struct ParquetDictionary {
+	hasDict: Bool = false
+	numValues: I64 = 0
+	dtype: DataType = .Int64
+	int64Vals: List[I64] = []
+	float64Vals: List[F64] = []
+	boolVals: List[Bool] = []
+	utf8Vals: List[String] = []
+	binaryVals: List[List[U8]] = []
+}
+
+/// Uncompressed dictionary page body + RLE_DICTIONARY data page body produced by the dictionary encoder.
+struct DictEncodedChunk {
+	dictNumValues: I32
+	dictBody: List[U8]
+	dataBody: List[U8]
+}
+
+// --- Thrift Serialization / Deserialization for DictionaryPageHeader ---
+
+fun WriteDictionaryPageHeader(var w: ThriftWriter, hdr: ParquetDictionaryPageHeader) {
+	w.BeginStruct()
+	w.WriteI32Field(PQ_FID_DICT_NUM_VALUES, hdr.numValues)
+	w.WriteI32Field(PQ_FID_DICT_ENCODING, hdr.encoding)
+	if hdr.isSorted {
+		w.WriteBoolField(PQ_FID_DICT_IS_SORTED, true)
+	}
+	w.EndStruct()
+}
+
+fun ReadDictionaryPageHeader(var r: ThriftReader) -> ParquetDictionaryPageHeader ! DataFrameError {
+	var hdr = ParquetDictionaryPageHeader{}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 {
+				hdr.numValues = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I32 {
+				hdr.encoding = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_BOOL_TRUE || fh.fieldType == THRIFT_BOOL_FALSE {
+				hdr.isSorted = fh.fieldType == THRIFT_BOOL_TRUE
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}
+
+// --- RLE_DICTIONARY Encoder ---
+
+fun BitWidthForCardinality(cardinality: I64) -> I64 {
+	if cardinality <= 1 { return 0 }
+	var bw: I64 = 0
+	var v = cardinality - 1
+	for v > 0 {
+		v = v >> 1
+		bw += 1
+	}
+	bw
+}
+
+fun BuildDictDataPageBody(col: Series, rowStart: I64, rowCount: I64, indices: List[U32], dictLen: I64) -> List[U8] {
+	let defLevels = List[U32].WithCapacity(rowCount)
+	var i: I64 = 0
+	for i < rowCount {
+		defLevels.Push(if col.validity[rowStart + i] { 1u32 } else { 0u32 })
+		i += 1
+	}
+	let defRle = EncodeRleHybrid(defLevels, 1)
+	let bw = BitWidthForCardinality(dictLen)
+	let idxRle: List[U8] = if bw > 0 && indices.Len() > 0 { EncodeRleHybrid(indices, bw) } else { [] }
+	let body = List[U8].WithCapacity(4 + defRle.Len() + 1 + idxRle.Len())
+	AppendLeU32(body, defRle.Len() as U32)
+	AppendBytes(body, defRle)
+	body.Push(bw as U8)
+	AppendBytes(body, idxRle)
+	body
+}
+
+/// Attempts `RLE_DICTIONARY` encoding for rows `[rowStart .. rowStart + rowCount)` of `col`.
+/// Returns `.None` when cardinality is too high (e.g. unique IDs) or column is `Bool`,
+/// so the caller falls back cleanly to `PLAIN`.
+fun TryEncodeDictColumn(col: Series, rowStart: I64, rowCount: I64, maxCardinality: I64) -> ?DictEncodedChunk {
+	if rowCount < 2 || maxCardinality <= 0 { return .None }
+	let capLimit = if maxCardinality < rowCount / 2 { maxCardinality } else { rowCount / 2 }
+	if capLimit <= 0 { return .None }
+
+	match col.dtype {
+		.Bool => .None
+		.Utf8 => {
+			let raw = col.RawUtf8View()
+			let dictMap: Map[String, U32] = [:]
+			let dictVals: List[String] = []
+			let indices = List[U32].WithCapacity(rowCount)
+			var nonNull: I64 = 0
+			var i: I64 = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					nonNull += 1
+					let s = raw[r]
+					match dictMap.Get(s) {
+						.Some(id) => indices.Push(id)
+						.None => {
+							if dictVals.Len() >= capLimit { return .None }
+							let id = dictVals.Len() as U32
+							dictMap.Set(s, id)
+							dictVals.Push(s)
+							indices.Push(id)
+						}
+					}
+				}
+				i += 1
+			}
+			let dictLen = dictVals.Len()
+			if nonNull < 2 || dictLen == 0 || dictLen * 2 > nonNull { return .None }
+			let dictBody: List[U8] = []
+			for s in dictVals {
+				AppendLeU32(dictBody, s.Len() as U32)
+				AppendStringBytes(dictBody, s)
+			}
+			let dataBody = BuildDictDataPageBody(col, rowStart, rowCount, indices, dictLen)
+			.Some(DictEncodedChunk{
+				dictNumValues: dictLen as I32
+				dictBody: dictBody
+				dataBody: dataBody
+			})
+		}
+		.Int64 => {
+			let raw = col.RawInt64View()
+			let dictMap: Map[I64, U32] = [:]
+			let dictVals: List[I64] = []
+			let indices = List[U32].WithCapacity(rowCount)
+			var nonNull: I64 = 0
+			var i: I64 = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					nonNull += 1
+					let v = raw[r]
+					match dictMap.Get(v) {
+						.Some(id) => indices.Push(id)
+						.None => {
+							if dictVals.Len() >= capLimit { return .None }
+							let id = dictVals.Len() as U32
+							dictMap.Set(v, id)
+							dictVals.Push(v)
+							indices.Push(id)
+						}
+					}
+				}
+				i += 1
+			}
+			let dictLen = dictVals.Len()
+			if nonNull < 2 || dictLen == 0 || dictLen * 2 > nonNull { return .None }
+			let dictBody = List[U8].WithCapacity(dictLen * 8)
+			for v in dictVals {
+				AppendLeU64(dictBody, v as U64)
+			}
+			let dataBody = BuildDictDataPageBody(col, rowStart, rowCount, indices, dictLen)
+			.Some(DictEncodedChunk{
+				dictNumValues: dictLen as I32
+				dictBody: dictBody
+				dataBody: dataBody
+			})
+		}
+		.Float64 => {
+			let raw = col.RawFloat64View()
+			let dictMap: Map[U64, U32] = [:]
+			let dictBits: List[U64] = []
+			let indices = List[U32].WithCapacity(rowCount)
+			var nonNull: I64 = 0
+			var i: I64 = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					nonNull += 1
+					let b = F64ToBits(raw[r])
+					match dictMap.Get(b) {
+						.Some(id) => indices.Push(id)
+						.None => {
+							if dictBits.Len() >= capLimit { return .None }
+							let id = dictBits.Len() as U32
+							dictMap.Set(b, id)
+							dictBits.Push(b)
+							indices.Push(id)
+						}
+					}
+				}
+				i += 1
+			}
+			let dictLen = dictBits.Len()
+			if nonNull < 2 || dictLen == 0 || dictLen * 2 > nonNull { return .None }
+			let dictBody = List[U8].WithCapacity(dictLen * 8)
+			for b in dictBits {
+				AppendLeU64(dictBody, b)
+			}
+			let dataBody = BuildDictDataPageBody(col, rowStart, rowCount, indices, dictLen)
+			.Some(DictEncodedChunk{
+				dictNumValues: dictLen as I32
+				dictBody: dictBody
+				dataBody: dataBody
+			})
+		}
+		.Binary => {
+			let raw = col.RawBinaryView()
+			let dictMap: Map[String, U32] = [:]
+			let dictVals: List[List[U8]] = []
+			let indices = List[U32].WithCapacity(rowCount)
+			var nonNull: I64 = 0
+			var i: I64 = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					nonNull += 1
+					let b = raw[r]
+					let k = String.FromBytes(b.AsSlice())
+					match dictMap.Get(k) {
+						.Some(id) => indices.Push(id)
+						.None => {
+							if dictVals.Len() >= capLimit { return .None }
+							let id = dictVals.Len() as U32
+							dictMap.Set(k, id)
+							dictVals.Push(b)
+							indices.Push(id)
+						}
+					}
+				}
+				i += 1
+			}
+			let dictLen = dictVals.Len()
+			if nonNull < 2 || dictLen == 0 || dictLen * 2 > nonNull { return .None }
+			let dictBody: List[U8] = []
+			for b in dictVals {
+				AppendLeU32(dictBody, b.Len() as U32)
+				AppendBytes(dictBody, b)
+			}
+			let dataBody = BuildDictDataPageBody(col, rowStart, rowCount, indices, dictLen)
+			.Some(DictEncodedChunk{
+				dictNumValues: dictLen as I32
+				dictBody: dictBody
+				dataBody: dataBody
+			})
+		}
+	}
+}
+
+// --- Dictionary Page & RLE_DICTIONARY Data Page Decoder ---
+
+fun DecodeDictionaryPage(pageBytes: List[U8], startPos: I64, endPos: I64, physType: I32, dtype: DataType, numValues: I64) -> ParquetDictionary ! DataFrameError {
+	if numValues < 0 {
+		return .Err(DataFrameError.ParquetError("negative num_values in DictionaryPageHeader"))
+	}
+	var dict = ParquetDictionary{ hasDict: true; numValues: numValues; dtype: dtype }
+	var pos = startPos
+	if physType == PQ_TYPE_INT32 {
+		if numValues > (endPos - pos) / 4 {
+			return .Err(DataFrameError.ParquetError("truncated INT32 dictionary page"))
+		}
+		dict.int64Vals.Reserve(numValues)
+		var i: I64 = 0
+		for i < numValues {
+			let v = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+				.Some(raw) => raw as I32 as I64
+				.None => return .Err(DataFrameError.ParquetError("truncated INT32 dictionary page"))
+			}
+			pos += 4
+			dict.int64Vals.Push(v)
+			i += 1
+		}
+		return .Ok(dict)
+	}
+	if physType == PQ_TYPE_INT64 {
+		if numValues > (endPos - pos) / 8 {
+			return .Err(DataFrameError.ParquetError("truncated INT64 dictionary page"))
+		}
+		dict.int64Vals.Reserve(numValues)
+		var i: I64 = 0
+		for i < numValues {
+			let v = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+				.Some(raw) => raw as I64
+				.None => return .Err(DataFrameError.ParquetError("truncated INT64 dictionary page"))
+			}
+			pos += 8
+			dict.int64Vals.Push(v)
+			i += 1
+		}
+		return .Ok(dict)
+	}
+	if physType == PQ_TYPE_FLOAT {
+		if numValues > (endPos - pos) / 4 {
+			return .Err(DataFrameError.ParquetError("truncated FLOAT dictionary page"))
+		}
+		dict.float64Vals.Reserve(numValues)
+		var i: I64 = 0
+		for i < numValues {
+			let f = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+				.Some(raw) => F32FromBits(raw) as F64
+				.None => return .Err(DataFrameError.ParquetError("truncated FLOAT dictionary page"))
+			}
+			pos += 4
+			dict.float64Vals.Push(f)
+			i += 1
+		}
+		return .Ok(dict)
+	}
+	if physType == PQ_TYPE_DOUBLE {
+		if numValues > (endPos - pos) / 8 {
+			return .Err(DataFrameError.ParquetError("truncated DOUBLE dictionary page"))
+		}
+		dict.float64Vals.Reserve(numValues)
+		var i: I64 = 0
+		for i < numValues {
+			let d = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+				.Some(raw) => F64FromBits(raw)
+				.None => return .Err(DataFrameError.ParquetError("truncated DOUBLE dictionary page"))
+			}
+			pos += 8
+			dict.float64Vals.Push(d)
+			i += 1
+		}
+		return .Ok(dict)
+	}
+	if physType == PQ_TYPE_BOOLEAN {
+		if numValues > (endPos - pos) * 8 {
+			return .Err(DataFrameError.ParquetError("truncated BOOLEAN dictionary page"))
+		}
+		dict.boolVals.Reserve(numValues)
+		var i: I64 = 0
+		for i < numValues {
+			let byteIdx = pos + (i >> 3)
+			let bit = pageBytes[byteIdx] >> (i & 7) as U8 & 1u8
+			dict.boolVals.Push(bit != 0u8)
+			i += 1
+		}
+		return .Ok(dict)
+	}
+	if physType == PQ_TYPE_BYTE_ARRAY {
+		let isUtf8 = match dtype {
+			.Utf8 => true
+			_ => false
+		}
+		var i: I64 = 0
+		if isUtf8 {
+			dict.utf8Vals.Reserve(numValues)
+			for i < numValues {
+				if pos + 4 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
+				}
+				let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
+				}
+				pos += 4
+				if blen < 0 || pos + blen > endPos {
+					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary payload"))
+				}
+				dict.utf8Vals.Push(String.FromBytes(pageBytes.AsSlice()[pos..pos + blen]))
+				pos += blen
+				i += 1
+			}
+		} else {
+			dict.binaryVals.Reserve(numValues)
+			for i < numValues {
+				if pos + 4 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
+				}
+				let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
+				}
+				pos += 4
+				if blen < 0 || pos + blen > endPos {
+					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary payload"))
+				}
+				let bytes = List[U8].WithCapacity(blen)
+				bytes.AppendSlice(pageBytes.AsSlice()[pos..pos + blen])
+				dict.binaryVals.Push(bytes)
+				pos += blen
+				i += 1
+			}
+		}
+		return .Ok(dict)
+	}
+	.Err(DataFrameError.ParquetError("unsupported physical type in dictionary page"))
+}
+
+fun PushNullPlaceholders(dest: ParquetColumnBuilder, count: I64) {
+	var i: I64 = 0
+	match dest.dtype {
+		.Int64 => {
+			for i < count {
+				dest.int64Data.Push(0)
+				i += 1
+			}
+		}
+		.Float64 => {
+			for i < count {
+				dest.float64Data.Push(0.0)
+				i += 1
+			}
+		}
+		.Bool => {
+			for i < count {
+				dest.boolData.Push(false)
+				i += 1
+			}
+		}
+		.Utf8 => {
+			for i < count {
+				dest.utf8Data.Push("")
+				i += 1
+			}
+		}
+		.Binary => {
+			for i < count {
+				dest.binaryData.Push([])
+				i += 1
+			}
+		}
+	}
+}
+
+fun DecodeDictIndicesIntoBuilder(dest: ParquetColumnBuilder, dict: ParquetDictionary, pageBytes: List[U8], startPos: I64, endPos: I64, validStart: I64, count: I64) -> Unit ! DataFrameError {
+	if !dict.hasDict {
+		return .Err(DataFrameError.ParquetError("dictionary-encoded data page missing dictionary page"))
+	}
+	let valid = dest.validity
+	var nonNull: I64 = 0
+	var i: I64 = 0
+	for i < count {
+		if valid[validStart + i] {
+			nonNull += 1
+		}
+		i += 1
+	}
+	if nonNull == 0 {
+		PushNullPlaceholders(dest, count)
+		return .Ok(.())
+	}
+	if dict.numValues <= 0 {
+		return .Err(DataFrameError.ParquetError("dictionary index out of bounds (empty dictionary)"))
+	}
+	if startPos >= endPos {
+		return .Err(DataFrameError.ParquetError("truncated RLE_DICTIONARY bit-width byte"))
+	}
+	let bitWidth = pageBytes[startPos] as I64
+	if bitWidth < 0 || bitWidth > 32 {
+		return .Err(DataFrameError.ParquetError("invalid RLE_DICTIONARY bit width"))
+	}
+	let indices = try DecodeRleHybridRange(pageBytes, startPos + 1, endPos, bitWidth, nonNull)
+	let dictLen = dict.numValues
+
+	var idxPos: I64 = 0
+	i = 0
+	match dest.dtype {
+		.Int64 => {
+			let out = dest.int64Data
+			out.Reserve(count)
+			let vals = dict.int64Vals
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push(0)
+				} else {
+					let di = indices[idxPos] as I64
+					idxPos += 1
+					if di < 0 || di >= dictLen {
+						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+					}
+					out.Push(vals[di])
+				}
+				i += 1
+			}
+		}
+		.Float64 => {
+			let out = dest.float64Data
+			out.Reserve(count)
+			let vals = dict.float64Vals
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push(0.0)
+				} else {
+					let di = indices[idxPos] as I64
+					idxPos += 1
+					if di < 0 || di >= dictLen {
+						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+					}
+					out.Push(vals[di])
+				}
+				i += 1
+			}
+		}
+		.Bool => {
+			let out = dest.boolData
+			let vals = dict.boolVals
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push(false)
+				} else {
+					let di = indices[idxPos] as I64
+					idxPos += 1
+					if di < 0 || di >= dictLen {
+						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+					}
+					out.Push(vals[di])
+				}
+				i += 1
+			}
+		}
+		.Utf8 => {
+			let out = dest.utf8Data
+			out.Reserve(count)
+			let vals = dict.utf8Vals
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push("")
+				} else {
+					let di = indices[idxPos] as I64
+					idxPos += 1
+					if di < 0 || di >= dictLen {
+						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+					}
+					out.Push(vals[di])
+				}
+				i += 1
+			}
+		}
+		.Binary => {
+			let out = dest.binaryData
+			let vals = dict.binaryVals
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push([])
+				} else {
+					let di = indices[idxPos] as I64
+					idxPos += 1
+					if di < 0 || di >= dictLen {
+						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+					}
+					out.Push(CloneBytes(vals[di]))
+				}
+				i += 1
+			}
+		}
+	}
+	.Ok(.())
+}

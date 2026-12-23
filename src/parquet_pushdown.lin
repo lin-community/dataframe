@@ -1,0 +1,215 @@
+//! Parquet RowGroup-level Predicate Pushdown types, diagnostics, and min/max/nullCount pruning evaluator.
+
+/// Comparison operator for RowGroup-level Predicate Pushdown against Parquet `Statistics`.
+pub enum ParquetFilterOp {
+	Eq
+	NotEq
+	Lt
+	LtEq
+	Gt
+	GtEq
+	IsNull
+	IsNotNull
+}
+
+/// Column filter predicate evaluated against RowGroup `Statistics` to skip irrelevant RowGroups.
+pub struct ParquetPredicate {
+	pub column: String
+	pub op: ParquetFilterOp
+	pub value: Scalar = .Null
+}
+
+def ParquetPredicate {
+	pub fun Eq(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .Eq; value: value }
+	}
+
+	pub fun NotEq(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .NotEq; value: value }
+	}
+
+	pub fun Lt(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .Lt; value: value }
+	}
+
+	pub fun LtEq(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .LtEq; value: value }
+	}
+
+	pub fun Gt(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .Gt; value: value }
+	}
+
+	pub fun GtEq(column: String, value: Scalar) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .GtEq; value: value }
+	}
+
+	pub fun IsNull(column: String) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .IsNull; value: .Null }
+	}
+
+	pub fun IsNotNull(column: String) -> ParquetPredicate {
+		ParquetPredicate{ column: column; op: .IsNotNull; value: .Null }
+	}
+}
+
+/// RowGroup pruning and row-count diagnostics returned by `ReadParquetWithStats`.
+pub struct ParquetReadStats {
+	pub totalRowGroups: I64
+	pub readRowGroups: I64
+	pub skippedRowGroups: I64
+	pub totalRowsInFile: I64
+	pub rowsRead: I64
+}
+
+/// Result pair returned by `ReadParquetWithStats` / `DataFrame.FromParquetWithStats`.
+pub struct ParquetReadResult {
+	pub frame: DataFrame
+	pub stats: ParquetReadStats
+}
+
+fun ValidateParquetPredicates(predicates: List[ParquetPredicate], leafIndexByName: Map[String, I64]) -> Unit ! DataFrameError {
+	for pred in predicates {
+		if !leafIndexByName.Has(pred.column) {
+			return .Err(DataFrameError.ColumnNotFound(pred.column))
+		}
+	}
+	.Ok(.())
+}
+
+fun CanPruneByBounds(op: ParquetFilterOp, cmpValToMin: I64, cmpValToMax: I64, boundsExact: Bool) -> Bool {
+	match op {
+		.Eq => cmpValToMin < 0 || cmpValToMax > 0
+		.NotEq => boundsExact && cmpValToMin == 0 && cmpValToMax == 0
+		.Lt => cmpValToMin <= 0
+		.LtEq => cmpValToMin < 0
+		.Gt => cmpValToMax >= 0
+		.GtEq => cmpValToMax > 0
+		.IsNull => false
+		.IsNotNull => false
+	}
+}
+
+fun CompareI64(a: I64, b: I64) -> I64 {
+	if a < b { return -1 }
+	if a > b { return 1 }
+	0
+}
+
+fun CompareF64(a: F64, b: F64) -> I64 {
+	if a < b { return -1 }
+	if a > b { return 1 }
+	0
+}
+
+fun CompareBool(a: Bool, b: Bool) -> I64 {
+	if a == b { return 0 }
+	if !a && b { return -1 }
+	1
+}
+
+fun EvaluatePredicateOnChunk(pred: ParquetPredicate, se: ParquetSchemaElement, chunk: ParquetColumnChunk, rgNumRows: I64) -> Bool {
+	if !chunk.hasMetaData || !chunk.metaData.hasStatistics { return false }
+	let stats = chunk.metaData.statistics
+
+	match pred.op {
+		.IsNull => return stats.hasNullCount && stats.nullCount == 0
+		.IsNotNull => return stats.hasNullCount && stats.nullCount >= rgNumRows
+		_ => {}
+	}
+
+	if pred.value.IsNull() { return false }
+	if stats.hasNullCount && stats.nullCount >= rgNumRows { return true }
+	if !stats.hasMinValue || !stats.hasMaxValue { return false }
+	let boundsExact = stats.isMinValueExact && stats.isMaxValueExact
+
+	if se.physType == PQ_TYPE_INT32 || se.physType == PQ_TYPE_INT64 {
+		let val = match pred.value.AsInt64() {
+			.Some(v) => v
+			.None => return false
+		}
+		let minV = match DecodeStatInt64(stats.minValue) {
+			.Some(v) => v
+			.None => return false
+		}
+		let maxV = match DecodeStatInt64(stats.maxValue) {
+			.Some(v) => v
+			.None => return false
+		}
+		return CanPruneByBounds(pred.op, CompareI64(val, minV), CompareI64(val, maxV), boundsExact)
+	}
+
+	if se.physType == PQ_TYPE_FLOAT || se.physType == PQ_TYPE_DOUBLE {
+		let val = match pred.value.AsFloat64() {
+			.Some(v) => v
+			.None => return false
+		}
+		if IsF64NaN(val) { return false }
+		let minV = match DecodeStatFloat64(stats.minValue) {
+			.Some(v) => v
+			.None => return false
+		}
+		let maxV = match DecodeStatFloat64(stats.maxValue) {
+			.Some(v) => v
+			.None => return false
+		}
+		if IsF64NaN(minV) || IsF64NaN(maxV) { return false }
+		return CanPruneByBounds(pred.op, CompareF64(val, minV), CompareF64(val, maxV), boundsExact)
+	}
+
+	if se.physType == PQ_TYPE_BOOLEAN {
+		let val = match pred.value.AsBool() {
+			.Some(v) => v
+			.None => return false
+		}
+		let minV = match stats.MinBool() {
+			.Some(v) => v
+			.None => return false
+		}
+		let maxV = match stats.MaxBool() {
+			.Some(v) => v
+			.None => return false
+		}
+		return CanPruneByBounds(pred.op, CompareBool(val, minV), CompareBool(val, maxV), boundsExact)
+	}
+
+	if se.physType == PQ_TYPE_BYTE_ARRAY {
+		let isUtf8 = se.isLogicalString || se.hasConvertedType && se.convertedType == PQ_CONVERTED_UTF8
+		if isUtf8 {
+			let val = match pred.value.AsUtf8() {
+				.Some(v) => v
+				.None => return false
+			}
+			let minV = String.FromBytes(stats.minValue.AsSlice())
+			let maxV = String.FromBytes(stats.maxValue.AsSlice())
+			return CanPruneByBounds(pred.op, CompareStrings(val, minV), CompareStrings(val, maxV), boundsExact)
+		} else {
+			let val = match pred.value.AsBinary() {
+				.Some(v) => v
+				.None => return false
+			}
+			return CanPruneByBounds(pred.op, CompareBytes(val, stats.minValue), CompareBytes(val, stats.maxValue), boundsExact)
+		}
+	}
+
+	false
+}
+
+/// Returns `true` when any predicate in the conjunction `predicates` proves that `rg`
+/// cannot contain a matching row based on its column chunk `Statistics`.
+fun ShouldSkipRowGroup(rg: ParquetRowGroup, leafSchemas: List[ParquetSchemaElement], leafIndexByName: Map[String, I64], predicates: List[ParquetPredicate]) -> Bool {
+	if predicates.Len() == 0 { return false }
+	for pred in predicates {
+		match leafIndexByName.Get(pred.column) {
+			.Some(colIdx) => {
+				if colIdx >= 0 && colIdx < rg.columns.Len() && colIdx < leafSchemas.Len() {
+					if EvaluatePredicateOnChunk(pred, leafSchemas[colIdx], rg.columns[colIdx], rg.numRows) {
+						return true
+					}
+				}
+			}
+			.None => {}
+		}
+	}
+	false
+}

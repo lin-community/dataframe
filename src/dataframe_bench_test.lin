@@ -130,3 +130,100 @@ fun BenchDataFrameToCsv10k(b: ^testing.Bench) {
 		b.Keep(s.Len())
 	})
 }
+
+fun MakeParquetProBenchFrame(n: I64) -> DataFrame {
+	let depts: Slice[String] = ["engineering", "platform-infra", "data-science", "security-ops", "product-design", "finance-core", "customer-success", "supply-chain"]
+	let ids = List[I64].WithCapacity(n)
+	let idValid = List[Bool].WithCapacity(n)
+	let deptData = List[String].WithCapacity(n)
+	let deptValid = List[Bool].WithCapacity(n)
+	let vals = List[F64].WithCapacity(n)
+	let valValid = List[Bool].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		ids.Push(i)
+		idValid.Push(true)
+		deptData.Push(depts[i % 8])
+		deptValid.Push(i % 17 != 0)
+		vals.Push((i % 64) as F64 * 1.25)
+		valValid.Push(true)
+		i += 1
+	}
+	match DataFrame.New([SeriesFromInt64Raw("id", ids, idValid), SeriesFromUtf8Raw("dept", deptData, deptValid), SeriesFromFloat64Raw("val", vals, valValid)]) {
+		.Ok(df) => df
+		.Err(_) => DataFrame.Empty()
+	}
+}
+
+@Bench
+fun BenchParquetWriteZstd100k(b: ^testing.Bench) {
+	let df = MakeParquetProBenchFrame(100000)
+	let opts = ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 25000; enableDictionary: true }
+	b.SetBytes(100000 * 28)
+	b.Iter(() => {
+		match df.ToParquetWith(opts) {
+			.Ok(bytes) => b.Keep(bytes.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchParquetReadDict100k(b: ^testing.Bench) {
+	let df = MakeParquetProBenchFrame(100000)
+	let emptyPq: List[U8] = []
+	let pq = match df.ToParquetWith(ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 25000; enableDictionary: true }) {
+		.Ok(bytes) => bytes
+		.Err(_) => emptyPq
+	}
+	b.SetBytes(pq.Len())
+	b.Iter(() => {
+		match DataFrame.FromParquet(pq) {
+			.Ok(out) => b.Keep(out.NumRows())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchParquetPushdownSkip(b: ^testing.Bench) {
+	let df = MakeParquetProBenchFrame(100000)
+	let emptyPq: List[U8] = []
+	// 20 RowGroups (5,000 rows each); predicate matches only 1 RowGroup (19 skipped!)
+	let pq = match df.ToParquetWith(ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 5000; enableDictionary: true }) {
+		.Ok(bytes) => bytes
+		.Err(_) => emptyPq
+	}
+	let opts = ParquetReadOptions.WithPredicates([ParquetPredicate.GtEq("id", .Int64(95000)), ParquetPredicate.Lt("id", .Int64(100000))])
+	b.SetBytes(pq.Len())
+	b.Iter(() => {
+		match DataFrame.FromParquetWithStats(pq, opts) {
+			.Ok(res) => b.Keep(res.frame.NumRows() + res.stats.skippedRowGroups)
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchSnappyVsZstd(b: ^testing.Bench) {
+	let df = MakeParquetProBenchFrame(10000)
+	let snappyOpts = ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 10000; enableDictionary: true }
+	let zstdOpts = ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 10000; enableDictionary: true }
+	b.SetBytes(10000 * 28 * 2)
+	b.Iter(() => {
+		var total: I64 = 0
+		match df.ToParquetWith(snappyOpts) {
+			.Ok(sb) => {
+				total += sb.Len()
+			}
+			.Err(_) => {}
+		}
+		match df.ToParquetWith(zstdOpts) {
+			.Ok(zb) => {
+				total += zb.Len()
+			}
+			.Err(_) => {}
+		}
+		b.Keep(total)
+	})
+}

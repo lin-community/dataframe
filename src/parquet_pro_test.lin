@@ -1,0 +1,676 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import lz4
+import std.testing
+
+fun AppendBeU32(buf: List[U8], v: U32) {
+	buf.Push((v >> 24u32 & 0xFFu32) as U8)
+	buf.Push((v >> 16u32 & 0xFFu32) as U8)
+	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push((v & 0xFFu32) as U8)
+}
+
+fun MakeLowCardMixedFrame(n: I64) -> DataFrame {
+	let depts: Slice[String] = ["engineering", "platform-infra", "data-science", "security-ops", "product-design", "finance-core", "customer-success", "supply-chain"]
+	let regions: Slice[String] = ["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"]
+	let tags: List[List[U8]] = [[0x01u8, 0x02u8, 0x03u8, 0x04u8], [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], [0x10u8, 0x20u8, 0x30u8, 0x40u8]]
+
+	let ids = List[I64].WithCapacity(n)
+	let idValid = List[Bool].WithCapacity(n)
+	let deptData = List[String].WithCapacity(n)
+	let deptValid = List[Bool].WithCapacity(n)
+	let regData = List[String].WithCapacity(n)
+	let regValid = List[Bool].WithCapacity(n)
+	let scoreData = List[F64].WithCapacity(n)
+	let scoreValid = List[Bool].WithCapacity(n)
+	let flagData = List[Bool].WithCapacity(n)
+	let flagValid = List[Bool].WithCapacity(n)
+	let binData = List[List[U8]].WithCapacity(n)
+	let binValid = List[Bool].WithCapacity(n)
+
+	var i: I64 = 0
+	for i < n {
+		ids.Push(i)
+		idValid.Push(true)
+		if i % 17 == 0 {
+			deptData.Push("")
+			deptValid.Push(false)
+		} else {
+			deptData.Push(depts[i % 8])
+			deptValid.Push(true)
+		}
+		regData.Push(regions[i % 4])
+		regValid.Push(true)
+		if i % 23 == 0 {
+			scoreData.Push(0.0)
+			scoreValid.Push(false)
+		} else {
+			scoreData.Push((i % 16) as F64 * 6.25)
+			scoreValid.Push(true)
+		}
+		flagData.Push(i % 3 == 0)
+		flagValid.Push(i % 19 != 0)
+		if i % 13 == 0 {
+			binData.Push([])
+			binValid.Push(false)
+		} else {
+			binData.Push(tags[i % 3])
+			binValid.Push(true)
+		}
+		i += 1
+	}
+
+	let sId = SeriesFromInt64Raw("id", ids, idValid)
+	let sDept = SeriesFromUtf8Raw("dept", deptData, deptValid)
+	let sReg = SeriesFromUtf8Raw("region", regData, regValid)
+	let sScore = SeriesFromFloat64Raw("score", scoreData, scoreValid)
+	let sFlag = SeriesFromBoolRaw("flag", flagData, flagValid)
+	let sBin = SeriesFromBinaryRaw("tag_bin", binData, binValid)
+	match DataFrame.New([sId, sDept, sReg, sScore, sFlag, sBin]) {
+		.Ok(df) => df
+		.Err(_) => DataFrame.Empty()
+	}
+}
+
+fun AssertFramesExactEqual(t: ^testing.Test, a: DataFrame, b: DataFrame) {
+	t.Equal(a.NumRows(), b.NumRows())
+	t.Equal(a.NumCols(), b.NumCols())
+	let ncols = a.NumCols()
+	let nrows = a.NumRows()
+	var c: I64 = 0
+	for c < ncols {
+		let colA = a.Columns()[c]
+		let colB = b.Columns()[c]
+		t.Equal(colA.name, colB.name)
+		t.Equal(colA.dtype.ToString(), colB.dtype.ToString())
+		var r: I64 = 0
+		for r < nrows {
+			let sa = match colA.Get(r) {
+				.Ok(v) => v
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			let sb = match colB.Get(r) {
+				.Ok(v) => v
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			t.Assert(sa.Equals(sb))
+			r += 1
+		}
+		c += 1
+	}
+}
+
+// Placed first in this test file per C19 to avoid race-detector allocator epoch noise.
+@Test
+fun TestParquetConcurrentReadFourWorkersRace(t: ^testing.Test) {
+	let df = MakeLowCardMixedFrame(400)
+	let pqZstd = match df.ToParquetWith(ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 100 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let pqGzip = match df.ToParquetWith(ParquetWriteOptions{ compression: .Gzip; rowGroupSize: 100 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let pqLz4 = match df.ToParquetWith(ParquetWriteOptions{ compression: .Lz4Raw; rowGroupSize: 100 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let pqSnappy = match df.ToParquetWith(ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 100 }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+
+	let pushOpts = ParquetReadOptions.ProjectWithPredicates(["id", "dept"], [ParquetPredicate.GtEq("id", .Int64(250))])
+	let h0 = spawn {
+		var ok = true
+		var iter: I64 = 0
+		for iter < 50 {
+			match DataFrame.FromParquet(pqZstd) {
+				.Ok(out) => if out.NumRows() != 400 || out.NumCols() != 6 {
+					ok = false
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			iter += 1
+		}
+		ok
+	}
+	let h1 = spawn {
+		var ok = true
+		var iter: I64 = 0
+		for iter < 50 {
+			match DataFrame.FromParquet(pqGzip) {
+				.Ok(out) => if out.NumRows() != 400 || out.NumCols() != 6 {
+					ok = false
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			iter += 1
+		}
+		ok
+	}
+	let h2 = spawn {
+		var ok = true
+		var iter: I64 = 0
+		for iter < 50 {
+			match DataFrame.FromParquet(pqLz4) {
+				.Ok(out) => if out.NumRows() != 400 || out.NumCols() != 6 {
+					ok = false
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			iter += 1
+		}
+		ok
+	}
+	let h3 = spawn {
+		var ok = true
+		var iter: I64 = 0
+		for iter < 50 {
+			match DataFrame.FromParquetWithStats(pqSnappy, pushOpts) {
+				.Ok(res) => if res.stats.skippedRowGroups != 2 || res.frame.NumRows() != 200 {
+					ok = false
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+			iter += 1
+		}
+		ok
+	}
+	t.Assert(h0.Join())
+	t.Assert(h1.Join())
+	t.Assert(h2.Join())
+	t.Assert(h3.Join())
+}
+
+@Test
+fun TestParquetAllFiveCompressionsAndSixTypesRoundTrip(t: ^testing.Test) {
+	// Verify Thrift codec codes and canonical names
+	t.Equal(ParquetCompression.Uncompressed.ToThriftCode(), 0 as I32)
+	t.Equal(ParquetCompression.Snappy.ToThriftCode(), 1 as I32)
+	t.Equal(ParquetCompression.Gzip.ToThriftCode(), 2 as I32)
+	t.Equal(ParquetCompression.Lz4.ToThriftCode(), 5 as I32)
+	t.Equal(ParquetCompression.Zstd.ToThriftCode(), 6 as I32)
+	t.Equal(ParquetCompression.Lz4Raw.ToThriftCode(), 7 as I32)
+	t.Equal(ParquetCompression.Gzip.ToString(), "GZIP")
+	t.Equal(ParquetCompression.Zstd.ToString(), "ZSTD")
+	t.Equal(ParquetCompression.Lz4Raw.ToString(), "LZ4_RAW")
+	t.Equal(ParquetCompression.Lz4.ToString(), "LZ4")
+
+	match ParquetCompression.FromThriftCode(6 as I32) {
+		.Ok(c) => t.Equal(c.ToString(), "ZSTD")
+		.Err(_) => t.Assert(false)
+	}
+	match ParquetCompression.FromThriftCode(99 as I32) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+
+	// Build mixed 6-column table with NULLs and repeated values (exercises both PLAIN and RLE_DICTIONARY)
+	let df = MakeLowCardMixedFrame(256)
+	let codecs: List[ParquetCompression] = [.Uncompressed, .Snappy, .Gzip, .Zstd, .Lz4Raw]
+	for codec in codecs {
+		// Round-trip with dictionary enabled
+		let pqDict = match df.ToParquetWith(ParquetWriteOptions{ compression: codec; rowGroupSize: 128; enableDictionary: true }) {
+			.Ok(b) => b
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		let meta = match ReadParquetMetaData(pqDict) {
+			.Ok(m) => m
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		t.Equal(meta.rowGroups.Len(), 2)
+		t.Equal(meta.rowGroups[0].columns[0].metaData.codec, codec.ToThriftCode())
+		let backDict = match DataFrame.FromParquet(pqDict) {
+			.Ok(d) => d
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		AssertFramesExactEqual(t, df, backDict)
+
+		// Differential check: round-trip with PLAIN only must match identically
+		let pqPlain = match df.ToParquetWith(ParquetWriteOptions{ compression: codec; rowGroupSize: 128; enableDictionary: false }) {
+			.Ok(b) => b
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		let backPlain = match DataFrame.FromParquet(pqPlain) {
+			.Ok(d) => d
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		AssertFramesExactEqual(t, backDict, backPlain)
+	}
+
+	// Writing deprecated legacy Hadoop LZ4 (codec 5) must be explicitly rejected
+	match df.ToParquetWith(ParquetWriteOptions{ compression: .Lz4 }) {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
+	}
+}
+
+fun BuildSyntheticV2AndLegacyParquet(physType: I32, isUtf8: Bool, isOptional: Bool, codec: ParquetCompression, dictBody: List[U8], dictCount: I32, defBytes: List[U8], valPayload: List[U8], numValues: I32, numNulls: I32, encoding: I32, isCompressed: Bool, useV2: Bool) -> List[U8] {
+	let out: List[U8] = []
+	AppendMagicPar1(out)
+	let hasDict = dictCount > 0 as I32
+	let dictOffset = out.Len()
+
+	if hasDict {
+		let compDict = match codec {
+			.Lz4 => {
+				let raw = lz4.CompressBlock(dictBody)
+				let framed: List[U8] = []
+				AppendBeU32(framed, dictBody.Len() as U32)
+				AppendBeU32(framed, raw.Len() as U32)
+				AppendBytes(framed, raw)
+				framed
+			}
+			_ => match ParquetCompressPage(codec, dictBody) {
+				.Ok(b) => b
+				.Err(_) => dictBody
+			}
+		}
+		let dh = ParquetPageHeader{
+			pageType: PQ_PAGE_DICTIONARY
+			uncompressedPageSize: dictBody.Len() as I32
+			compressedPageSize: compDict.Len() as I32
+			hasDictionaryPageHeader: true
+			dictionaryPageHeader: ParquetDictionaryPageHeader{ numValues: dictCount; encoding: PQ_ENC_PLAIN }
+		}
+		var dw = ThriftWriter.New()
+		WritePageHeader(var dw, dh)
+		AppendBytes(out, dw.Bytes())
+		AppendBytes(out, compDict)
+	}
+
+	let dataOffset = out.Len()
+	if useV2 {
+		let compVals = if isCompressed {
+			match codec {
+				.Lz4 => {
+					let raw = lz4.CompressBlock(valPayload)
+					let framed: List[U8] = []
+					AppendBeU32(framed, valPayload.Len() as U32)
+					AppendBeU32(framed, raw.Len() as U32)
+					AppendBytes(framed, raw)
+					framed
+				}
+				_ => match ParquetCompressPage(codec, valPayload) {
+					.Ok(b) => b
+					.Err(_) => valPayload
+				}
+			}
+		} else {
+			valPayload
+		}
+		let ph = ParquetPageHeader{
+			pageType: PQ_PAGE_DATA_V2
+			uncompressedPageSize: (defBytes.Len() + valPayload.Len()) as I32
+			compressedPageSize: (defBytes.Len() + compVals.Len()) as I32
+			hasDataPageHeaderV2: true
+			dataPageHeaderV2: ParquetDataPageHeaderV2{
+				numValues: numValues
+				numNulls: numNulls
+				numRows: numValues
+				encoding: encoding
+				defLevelsByteLen: defBytes.Len() as I32
+				repLevelsByteLen: 0 as I32
+				isCompressed: isCompressed
+			}
+		}
+		var pw = ThriftWriter.New()
+		WritePageHeader(var pw, ph)
+		AppendBytes(out, pw.Bytes())
+		AppendBytes(out, defBytes)
+		AppendBytes(out, compVals)
+	} else {
+		let v1Body: List[U8] = []
+		if isOptional {
+			AppendLeU32(v1Body, defBytes.Len() as U32)
+			AppendBytes(v1Body, defBytes)
+		}
+		AppendBytes(v1Body, valPayload)
+		let compBody = match codec {
+			.Lz4 => {
+				let raw = lz4.CompressBlock(v1Body)
+				let framed: List[U8] = []
+				AppendBeU32(framed, v1Body.Len() as U32)
+				AppendBeU32(framed, raw.Len() as U32)
+				AppendBytes(framed, raw)
+				framed
+			}
+			_ => match ParquetCompressPage(codec, v1Body) {
+				.Ok(b) => b
+				.Err(_) => v1Body
+			}
+		}
+		let ph = ParquetPageHeader{
+			pageType: PQ_PAGE_DATA
+			uncompressedPageSize: v1Body.Len() as I32
+			compressedPageSize: compBody.Len() as I32
+			hasDataPageHeader: true
+			dataPageHeader: ParquetDataPageHeader{
+				numValues: numValues
+				encoding: encoding
+				defLevelEncoding: PQ_ENC_RLE
+				repLevelEncoding: PQ_ENC_RLE
+			}
+		}
+		var pw = ThriftWriter.New()
+		WritePageHeader(var pw, ph)
+		AppendBytes(out, pw.Bytes())
+		AppendBytes(out, compBody)
+	}
+
+	let totalComp = out.Len() - dictOffset
+	let rep = if isOptional { PQ_REP_OPTIONAL } else { PQ_REP_REQUIRED }
+	let schema: List[ParquetSchemaElement] = [ParquetSchemaElement{
+		name: "schema"
+		hasType: false
+		physType: 0 as I32
+		typeLength: 0 as I32
+		hasRepetition: false
+		repetitionType: 0 as I32
+		hasNumChildren: true
+		numChildren: 1 as I32
+		hasConvertedType: false
+		convertedType: 0 as I32
+		isLogicalString: false
+	}, ParquetSchemaElement{
+		name: "col"
+		hasType: true
+		physType: physType
+		typeLength: 0 as I32
+		hasRepetition: true
+		repetitionType: rep
+		hasNumChildren: false
+		numChildren: 0 as I32
+		hasConvertedType: isUtf8
+		convertedType: PQ_CONVERTED_UTF8
+		isLogicalString: isUtf8
+	}]
+	let cm = ParquetColumnMetaData{
+		physType: physType
+		encodings: [encoding, PQ_ENC_RLE]
+		pathInSchema: ["col"]
+		codec: codec.ToThriftCode()
+		numValues: numValues as I64
+		totalUncompressedSize: totalComp + 1024
+		totalCompressedSize: totalComp
+		dataPageOffset: dataOffset
+		hasDictionaryPageOffset: hasDict
+		dictionaryPageOffset: dictOffset
+	}
+	let rg = ParquetRowGroup{
+		columns: [ParquetColumnChunk{ fileOffset: dictOffset; hasMetaData: true; metaData: cm }]
+		totalByteSize: totalComp + 1024
+		numRows: numValues as I64
+	}
+	let fm = ParquetFileMetaData{
+		version: 2 as I32
+		schema: schema
+		numRows: numValues as I64
+		rowGroups: [rg]
+		createdBy: "parquet-v2-golden"
+	}
+	var fw = ThriftWriter.New()
+	WriteFileMetaData(var fw, fm)
+	let fBytes = fw.Bytes()
+	AppendBytes(out, fBytes)
+	AppendLeU32(out, fBytes.Len() as U32)
+	AppendMagicPar1(out)
+	out
+}
+
+@Test
+fun TestParquetDataPageV2AndLegacyHadoopLz4AndInt32FloatDict(t: ^testing.Test) {
+	// 1. DATA_PAGE_V2 + ZSTD + RLE_DICTIONARY + optional NULLs (UTF8)
+	let dictBody: List[U8] = []
+	for s in ["alpha", "beta", "gamma"] {
+		AppendLeU32(dictBody, s.Len() as U32)
+		AppendStringBytes(dictBody, s)
+	}
+	let defRle = EncodeRleHybrid([1u32, 0u32, 1u32, 1u32, 0u32, 1u32], 1)
+	let idxPayload: List[U8] = [2u8]
+	AppendBytes(idxPayload, EncodeRleHybrid([0u32, 2u32, 1u32, 0u32], 2))
+
+	let v2Zstd = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_BYTE_ARRAY, true, true, .Zstd, dictBody, 3 as I32, defRle, idxPayload, 6 as I32, 2 as I32, PQ_ENC_RLE_DICTIONARY, true, true)
+	let df1 = match ReadParquet(v2Zstd) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df1.NumRows(), 6)
+	match df1.Column("col") {
+		.Ok(c) => {
+			t.Equal(c.FormatValue(0), "alpha")
+			t.Assert(c.IsNull(1))
+			t.Equal(c.FormatValue(2), "gamma")
+			t.Equal(c.FormatValue(3), "beta")
+			t.Assert(c.IsNull(4))
+			t.Equal(c.FormatValue(5), "alpha")
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 2. DATA_PAGE_V2 with is_compressed = false even when codec = Gzip (PLAIN INT32, required)
+	let i32Vals: List[U8] = []
+	AppendLeU32(i32Vals, -42 as I32 as U32)
+	AppendLeU32(i32Vals, 0u32)
+	AppendLeU32(i32Vals, 99999u32)
+	let v2Uncomp = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_INT32, false, false, .Gzip, [], 0 as I32, [], i32Vals, 3 as I32, 0 as I32, PQ_ENC_PLAIN, false, true)
+	let df2 = match ReadParquet(v2Uncomp) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match df2.Column("col") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(-42))
+			t.Assert(c.GetInt64(1) == .Some(0))
+			t.Assert(c.GetInt64(2) == .Some(99999))
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// 3. DATA_PAGE_V2 all-null optional column with empty defLevelsByteLen == 0
+	let v2AllNull = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_INT64, false, true, .Lz4Raw, [], 0 as I32, [], [], 4 as I32, 4 as I32, PQ_ENC_PLAIN, true, true)
+	let df3 = match ReadParquet(v2AllNull) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match df3.Column("col") {
+		.Ok(c) => t.Equal(c.NullCount(), 4)
+		.Err(_) => t.Assert(false)
+	}
+
+	// 4. Legacy Hadoop LZ4 (codec 5) + legacy PLAIN_DICTIONARY (encoding 2) + FLOAT physical type
+	let fltDict: List[U8] = []
+	AppendLeU32(fltDict, F32ToBits(1.25 as F32))
+	AppendLeU32(fltDict, F32ToBits(-3.5 as F32))
+	let fltDef = EncodeRleHybrid([1u32, 1u32, 0u32, 1u32], 1)
+	let fltIdx: List[U8] = [1u8]
+	AppendBytes(fltIdx, EncodeRleHybrid([0u32, 1u32, 0u32], 1))
+	let legacyLz4 = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_FLOAT, false, true, .Lz4, fltDict, 2 as I32, fltDef, fltIdx, 4 as I32, 1 as I32, PQ_ENC_PLAIN_DICTIONARY, true, false)
+	let df4 = match ReadParquet(legacyLz4) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	match df4.Column("col") {
+		.Ok(c) => {
+			match c.GetFloat64(0) {
+				.Some(v) => t.Assert(math.Abs(v - 1.25) < 1e-6)
+				.None => t.Assert(false)
+			}
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(math.Abs(v - -3.5) < 1e-6)
+				.None => t.Assert(false)
+			}
+			t.Assert(c.IsNull(2))
+			match c.GetFloat64(3) {
+				.Some(v) => t.Assert(math.Abs(v - 1.25) < 1e-6)
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestParquet100kLowCardinalityDictZstdVsPlain(t: ^testing.Test) {
+	let n: I64 = 100000
+	let df = MakeLowCardMixedFrame(n)
+
+	// 1. Low-cardinality string column alone: RLE_DICTIONARY (even uncompressed!) must be 5x-20x smaller than PLAIN
+	let strOnly = match df.Select(["dept"]) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let strPlain = match strOnly.ToParquetWith(ParquetWriteOptions{
+		compression: .Uncompressed
+		rowGroupSize: 50000
+		enableDictionary: false
+	}) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let strDict = match strOnly.ToParquetWith(ParquetWriteOptions{
+		compression: .Uncompressed
+		rowGroupSize: 50000
+		enableDictionary: true
+	}) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	// 100k strings (~15 bytes each = ~1.5 MB PLAIN) vs 4-bit RLE_DICTIONARY (~50 KB -> >20x smaller!)
+	t.Assert(strDict.Len() * 10 < strPlain.Len())
+
+	// 2. Full 100k mixed table: RLE_DICTIONARY + Zstd vs PLAIN + Uncompressed
+	let pqPlain = match df.ToParquetWith(ParquetWriteOptions{
+		compression: .Uncompressed
+		rowGroupSize: 50000
+		enableDictionary: false
+	}) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let pqDictZstd = match df.ToParquetWith(ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 50000; enableDictionary: true }) {
+		.Ok(b) => b
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Assert(pqDictZstd.Len() * 5 < pqPlain.Len())
+
+	// Verify metadata records RLE_DICTIONARY on low-cardinality dept column and PLAIN on unique id column
+	let meta = match ReadParquetMetaData(pqDictZstd) {
+		.Ok(m) => m
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(meta.rowGroups.Len(), 2)
+	t.Assert(!meta.rowGroups[0].columns[0].metaData.hasDictionaryPageOffset)
+	t.Assert(meta.rowGroups[0].columns[1].metaData.hasDictionaryPageOffset)
+
+	// Full 100k round-trip read and value verification
+	let back = match DataFrame.FromParquet(pqDictZstd) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(back.NumRows(), n)
+	t.Equal(back.NumCols(), 6)
+	match back.Column("id") {
+		.Ok(c) => {
+			t.Assert(c.GetInt64(0) == .Some(0))
+			t.Assert(c.GetInt64(50000) == .Some(50000))
+			t.Assert(c.GetInt64(n - 1) == .Some(n - 1))
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("dept") {
+		.Ok(c) => {
+			t.Assert(c.IsNull(0))
+			t.Equal(c.FormatValue(1), "platform-infra")
+			t.Equal(c.FormatValue(n - 1), "supply-chain")
+		}
+		.Err(_) => t.Assert(false)
+	}
+	match back.Column("score") {
+		.Ok(c) => {
+			t.Assert(c.IsNull(0))
+			match c.GetFloat64(1) {
+				.Some(v) => t.Assert(math.Abs(v - 6.25) < 1e-9)
+				.None => t.Assert(false)
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+}

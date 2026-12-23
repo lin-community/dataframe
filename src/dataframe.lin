@@ -1097,10 +1097,16 @@ def DataFrame {
 		ReadParquet(data)
 	}
 
-	/// Decodes an Apache Parquet byte buffer with explicit read options (projection, row-group memory limit).
+	/// Decodes an Apache Parquet byte buffer with explicit read options (projection, predicate pushdown, row-group memory limit).
 
 	pub fun FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame ! DataFrameError {
 		ReadParquetWith(data, opts)
+	}
+
+	/// Decodes an Apache Parquet byte buffer with explicit options and returns RowGroup pruning statistics.
+
+	pub fun FromParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> ParquetReadResult ! DataFrameError {
+		ReadParquetWithStats(data, opts)
 	}
 }
 
