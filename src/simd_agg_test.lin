@@ -1,0 +1,356 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun F64OptEqExactOrClose(got: ?F64, want: ?F64, relTol: F64, label: String, t: ^testing.Test) {
+	match got {
+		.None => match want {
+			.None => {}
+			.Some(_) => t.Assert(false, label + ": expected Some, got None")
+		}
+		.Some(gv) => match want {
+			.None => t.Assert(false, label + ": expected None, got Some")
+			.Some(wv) => {
+				if IsF64NaN(wv) {
+					t.Assert(IsF64NaN(gv), label + ": expected NaN")
+				} else if IsF64Inf(wv) {
+					t.Assert(IsF64Inf(gv) && gv < 0.0 == wv < 0.0, label + ": Inf sign mismatch")
+				} else {
+					let diff = math.Abs(gv - wv)
+					let scale = math.Max(1.0, math.Max(math.Abs(gv), math.Abs(wv)))
+					t.Assert(!IsF64NaN(gv) && diff <= relTol * scale, label + ": value mismatch")
+				}
+			}
+		}
+	}
+}
+
+fun F64OptExact(got: ?F64, want: ?F64, label: String, t: ^testing.Test) {
+	match got {
+		.None => match want {
+			.None => {}
+			.Some(_) => t.Assert(false, label + ": expected Some, got None")
+		}
+		.Some(gv) => match want {
+			.None => t.Assert(false, label + ": expected None, got Some")
+			.Some(wv) => {
+				if IsF64NaN(wv) {
+					t.Assert(IsF64NaN(gv), label + ": expected NaN")
+				} else if IsF64Inf(wv) {
+					t.Assert(IsF64Inf(gv) && gv < 0.0 == wv < 0.0, label + ": Inf sign mismatch")
+				} else {
+					t.Assert(gv == wv, label + ": exact value mismatch")
+				}
+			}
+		}
+	}
+}
+
+fun MakeLcgF64(n: I64, seedStart: U64) -> List[F64] {
+	let out = List[F64].WithCapacity(n)
+	var state = seedStart
+	var i: I64 = 0
+	for i < n {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let raw = (state >> 16u64 & 0xFFFFu64) as I64
+		let centered = (raw - 32768) as F64 * 0.125
+		out.Push(centered)
+		i += 1
+	}
+	out
+}
+
+fun MakeLcgI64(n: I64, seedStart: U64) -> List[I64] {
+	let out = List[I64].WithCapacity(n)
+	var state = seedStart
+	var i: I64 = 0
+	for i < n {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let v = (state >> 20u64 & 0x3FFFFFFFu64) as I64 - 536870912
+		out.Push(v)
+		i += 1
+	}
+	out
+}
+
+fun MakeBoolPattern(n: I64, period: I64, offset: I64) -> List[Bool] {
+	let out = List[Bool].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		if period <= 0 {
+			out.Push(false)
+		} else {
+			out.Push((i + offset) % period != 0)
+		}
+		i += 1
+	}
+	out
+}
+
+fun CheckF64SeriesDifferential(vals: List[F64], valid: List[Bool], relTol: F64, label: String, t: ^testing.Test) {
+	let col = match Series.FromFloat64WithValidity("f", vals, valid) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Assert(false, label + ": failed to build series")
+			return
+		}
+	}
+	F64OptEqExactOrClose(col.Sum(), ScalarSumF64(vals, valid), relTol, label + ".Sum", t)
+	F64OptEqExactOrClose(col.Mean(), ScalarMeanF64(vals, valid), relTol, label + ".Mean", t)
+	F64OptExact(col.Min(), ScalarMinF64(vals, valid), label + ".Min", t)
+	F64OptExact(col.Max(), ScalarMaxF64(vals, valid), label + ".Max", t)
+}
+
+fun CheckI64SeriesDifferential(vals: List[I64], valid: List[Bool], relTol: F64, label: String, t: ^testing.Test) {
+	let col = match Series.FromInt64WithValidity("i", vals, valid) {
+		.Ok(s) => s
+		.Err(_) => {
+			t.Assert(false, label + ": failed to build series")
+			return
+		}
+	}
+	F64OptEqExactOrClose(col.Sum(), ScalarSumI64(vals, valid), relTol, label + ".Sum", t)
+	F64OptEqExactOrClose(col.Mean(), ScalarMeanI64(vals, valid), relTol, label + ".Mean", t)
+	F64OptExact(col.Min(), ScalarMinI64(vals, valid), label + ".Min", t)
+	F64OptExact(col.Max(), ScalarMaxI64(vals, valid), label + ".Max", t)
+}
+
+@Test
+fun TestSimdDiffF64AllLengths0To80(t: ^testing.Test) {
+	// 81 distinct unaligned/aligned lengths * 4 ops = 324 differential checks.
+	var len: I64 = 0
+	for len <= 80 {
+		let vals = MakeLcgF64(len, 0x123456789ABCDEFu64 + len as U64 * 97u64)
+		let valid = MakeAllValid(len)
+		CheckF64SeriesDifferential(vals, valid, 1e-12, "f64_dense_len", t)
+		len += 1
+	}
+}
+
+@Test
+fun TestSimdDiffI64AllLengths0To80(t: ^testing.Test) {
+	// 81 distinct unaligned/aligned lengths * 4 ops = 324 differential checks.
+	var len: I64 = 0
+	for len <= 80 {
+		let vals = MakeLcgI64(len, 0xFEDCBA987654321u64 + len as U64 * 131u64)
+		let valid = MakeAllValid(len)
+		CheckI64SeriesDifferential(vals, valid, 1e-12, "i64_dense_len", t)
+		len += 1
+	}
+}
+
+@Test
+fun TestSimdDiffLargeUnalignedLengths(t: ^testing.Test) {
+	let lengths: List[I64] = [127, 128, 129, 255, 256, 257, 1000, 1001, 1003, 1007, 4095, 4096, 4097, 4099, 10007]
+	for len in lengths {
+		let fv = MakeLcgF64(len, 0xCAFEBABE0001u64 + len as U64)
+		let iv = MakeLcgI64(len, 0xDEADBEEF0002u64 + len as U64)
+		let valid = MakeAllValid(len)
+		CheckF64SeriesDifferential(fv, valid, 1e-11, "f64_large", t)
+		CheckI64SeriesDifferential(iv, valid, 1e-11, "i64_large", t)
+	}
+}
+
+@Test
+fun TestSimdDiffNullableColumns(t: ^testing.Test) {
+	// 40 lengths * 4 null patterns = 160 nullable differential cases (x2 types x4 ops).
+	var len: I64 = 0
+	for len < 40 {
+		let fv = MakeLcgF64(len, 0x9999u64 + len as U64)
+		let iv = MakeLcgI64(len, 0x8888u64 + len as U64)
+		// All null
+		let allNull = MakeBoolPattern(len, 0, 0)
+		CheckF64SeriesDifferential(fv, allNull, 1e-12, "f64_all_null", t)
+		CheckI64SeriesDifferential(iv, allNull, 1e-12, "i64_all_null", t)
+		// Null at index 0
+		let nullFirst = MakeBoolPattern(len, len + 5, 0)
+		CheckF64SeriesDifferential(fv, nullFirst, 1e-12, "f64_null_first", t)
+		CheckI64SeriesDifferential(iv, nullFirst, 1e-12, "i64_null_first", t)
+		// Null every 3rd
+		let nullEvery3 = MakeBoolPattern(len, 3, 1)
+		CheckF64SeriesDifferential(fv, nullEvery3, 1e-12, "f64_null_every3", t)
+		CheckI64SeriesDifferential(iv, nullEvery3, 1e-12, "i64_null_every3", t)
+		// Null only at last index
+		let nullLast = MakeAllValid(len)
+		if len > 0 {
+			nullLast[len - 1] = false
+		}
+		CheckF64SeriesDifferential(fv, nullLast, 1e-12, "f64_null_last", t)
+		CheckI64SeriesDifferential(iv, nullLast, 1e-12, "i64_null_last", t)
+		len += 1
+	}
+}
+
+@Test
+fun TestSimdDiffF64NaNPositions(t: ^testing.Test) {
+	let qnan = F64FromBits(0x7FF8000000000000u64)
+	let qnanPayload = F64FromBits(0x7FF8000000001234u64)
+	let negQnan = F64FromBits(0xFFF8000000000001u64)
+	let nanVariants: List[F64] = [qnan, qnanPayload, negQnan]
+
+	// Inject NaN at every single position 0..39 for length 40 across all 3 NaN bit patterns = 120 cases!
+	let n: I64 = 40
+	for nanVal in nanVariants {
+		var pos: I64 = 0
+		for pos < n {
+			let vals = MakeLcgF64(n, 0xABCDu64 + pos as U64)
+			vals[pos] = nanVal
+			let valid = MakeAllValid(n)
+			CheckF64SeriesDifferential(vals, valid, 1e-12, "f64_nan_pos", t)
+			pos += 1
+		}
+	}
+
+	// All NaNs
+	let allNan = List[F64].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		allNan.Push(qnan)
+		i += 1
+	}
+	CheckF64SeriesDifferential(allNan, MakeAllValid(32), 1e-12, "f64_all_nan", t)
+
+	// NaN masked out by null validity bitmap
+	let masked = MakeLcgF64(32, 0x5555u64)
+	let maskedValid = MakeAllValid(32)
+	masked[0] = qnan
+	maskedValid[0] = false
+	masked[17] = negQnan
+	maskedValid[17] = false
+	CheckF64SeriesDifferential(masked, maskedValid, 1e-12, "f64_masked_nan", t)
+}
+
+@Test
+fun TestSimdDiffF64InfSignedZeroAndExtremes(t: ^testing.Test) {
+	let posInf = F64FromBits(0x7FF0000000000000u64)
+	let negInf = F64FromBits(0xFFF0000000000000u64)
+	let posZero = 0.0
+	let negZero = F64FromBits(0x8000000000000000u64)
+	let qnan = F64FromBits(0x7FF8000000000000u64)
+	let subnorm = F64FromBits(0x0000000000000001u64)
+	let negSubnorm = F64FromBits(0x8000000000000001u64)
+	let maxFin = F64FromBits(0x7FEFFFFFFFFFFFFFu64)
+	let minFin = F64FromBits(0xFFEFFFFFFFFFFFFFu64)
+
+	// Test +Inf at various positions
+	var pos: I64 = 0
+	for pos < 25 {
+		let vals = MakeLcgF64(25, 0x1111u64 + pos as U64)
+		vals[pos] = posInf
+		CheckF64SeriesDifferential(vals, MakeAllValid(25), 1e-12, "f64_pos_inf", t)
+		pos += 1
+	}
+	// Test -Inf at various positions
+	pos = 0
+	for pos < 25 {
+		let vals = MakeLcgF64(25, 0x2222u64 + pos as U64)
+		vals[pos] = negInf
+		CheckF64SeriesDifferential(vals, MakeAllValid(25), 1e-12, "f64_neg_inf", t)
+		pos += 1
+	}
+	// Both +Inf and -Inf => Sum is NaN, Min is -Inf, Max is +Inf
+	let bothInf = MakeLcgF64(33, 0x3333u64)
+	bothInf[3] = posInf
+	bothInf[29] = negInf
+	CheckF64SeriesDifferential(bothInf, MakeAllValid(33), 1e-12, "f64_both_inf", t)
+
+	// Inf + NaN
+	let infNan = MakeLcgF64(24, 0x4444u64)
+	infNan[1] = posInf
+	infNan[15] = qnan
+	CheckF64SeriesDifferential(infNan, MakeAllValid(24), 1e-12, "f64_inf_nan", t)
+
+	// Signed zeros
+	let zeros = List[F64].WithCapacity(31)
+	var i: I64 = 0
+	for i < 31 {
+		zeros.Push(if i % 2 == 0 { negZero } else { posZero })
+		i += 1
+	}
+	CheckF64SeriesDifferential(zeros, MakeAllValid(31), 1e-12, "f64_signed_zeros", t)
+
+	// Subnormals
+	let subs = List[F64].WithCapacity(35)
+	i = 0
+	for i < 35 {
+		subs.Push(if i % 3 == 0 { negSubnorm } else { subnorm })
+		i += 1
+	}
+	CheckF64SeriesDifferential(subs, MakeAllValid(35), 1e-12, "f64_subnormals", t)
+
+	// Single extreme finite min/max surrounded by modest values
+	let extMin = MakeLcgF64(37, 0x6666u64)
+	extMin[19] = minFin
+	CheckF64SeriesDifferential(extMin, MakeAllValid(37), 1e-12, "f64_ext_min", t)
+
+	let extMax = MakeLcgF64(37, 0x7777u64)
+	extMax[19] = maxFin
+	CheckF64SeriesDifferential(extMax, MakeAllValid(37), 1e-12, "f64_ext_max", t)
+}
+
+@Test
+fun TestSimdDiffI64Extremes(t: ^testing.Test) {
+	let i64Max: I64 = 9223372036854775807
+	let i64Min: I64 = -9223372036854775807 - 1
+	let bigPos: I64 = 9007199254740993 // 2^53 + 1
+	let bigNeg: I64 = -9007199254740993
+
+	var pos: I64 = 0
+	for pos < 25 {
+		let vals = MakeLcgI64(25, 0xAA00u64 + pos as U64)
+		vals[pos] = i64Max
+		CheckI64SeriesDifferential(vals, MakeAllValid(25), 1e-12, "i64_max_pos", t)
+		pos += 1
+	}
+	pos = 0
+	for pos < 25 {
+		let vals = MakeLcgI64(25, 0xBB00u64 + pos as U64)
+		vals[pos] = i64Min
+		CheckI64SeriesDifferential(vals, MakeAllValid(25), 1e-12, "i64_min_pos", t)
+		pos += 1
+	}
+
+	let mixed = List[I64].WithCapacity(33)
+	var i: I64 = 0
+	for i < 33 {
+		if i == 0 {
+			mixed.Push(bigPos)
+		} else if i == 17 {
+			mixed.Push(bigNeg)
+		} else if i == 32 {
+			mixed.Push(i64Max)
+		} else if i == 5 {
+			mixed.Push(i64Min)
+		} else {
+			mixed.Push(i - 16)
+		}
+		i += 1
+	}
+	CheckI64SeriesDifferential(mixed, MakeAllValid(33), 1e-12, "i64_mixed_extremes", t)
+}
+
+@Test
+fun TestSimdIsAllValidDenseExhaustive(t: ^testing.Test) {
+	// Test every length 0..64 all-true and single-false at every index.
+	var len: I64 = 0
+	for len <= 64 {
+		let allTrue = MakeAllValid(len)
+		t.Assert(IsAllValidDense(allTrue), "expected all-valid true")
+		var fpos: I64 = 0
+		for fpos < len {
+			allTrue[fpos] = false
+			t.Assert(!IsAllValidDense(allTrue), "expected all-valid false")
+			allTrue[fpos] = true
+			fpos += 1
+		}
+		len += 1
+	}
+	// Non-numeric columns still return None.
+	t.Assert(Series.FromBool("b", [true, false]).Sum().IsNone())
+	t.Assert(Series.FromBool("b", [true, false]).Mean().IsNone())
+	t.Assert(Series.FromBool("b", [true, false]).Min().IsNone())
+	t.Assert(Series.FromBool("b", [true, false]).Max().IsNone())
+	t.Assert(Series.FromUtf8("s", ["a", "b"]).Sum().IsNone())
+	t.Assert(Series.FromBinary("x", [[1u8]]).Min().IsNone())
+}

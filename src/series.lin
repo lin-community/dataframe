@@ -1235,78 +1235,20 @@ def Series {
 	/// Computes the sum of non-null numeric entries as `F64`, or `.None` if non-numeric or all null.
 
 	pub fun Sum(self) -> ?F64 {
-		let valid = self.validity
-		let n = valid.Len()
-		var acc: F64 = 0.0
-		var found = false
 		match self.dtype {
-			.Int64 => {
-				let raw = self.int64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						acc += raw[i] as F64
-						found = true
-					}
-					i += 1
-				}
-			}
-			.Float64 => {
-				let raw = self.float64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						acc += raw[i]
-						found = true
-					}
-					i += 1
-				}
-			}
-			_ => return .None
-		}
-		if found {
-			.Some(acc)
-		} else {
-			.None
+			.Int64 => AggSumI64(self.int64Data, self.validity)
+			.Float64 => AggSumF64(self.float64Data, self.validity)
+			_ => .None
 		}
 	}
 
 	/// Computes the arithmetic mean of non-null numeric entries as `F64`.
 
 	pub fun Mean(self) -> ?F64 {
-		let valid = self.validity
-		let n = valid.Len()
-		var acc: F64 = 0.0
-		var cnt: I64 = 0
 		match self.dtype {
-			.Int64 => {
-				let raw = self.int64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						acc += raw[i] as F64
-						cnt += 1
-					}
-					i += 1
-				}
-			}
-			.Float64 => {
-				let raw = self.float64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						acc += raw[i]
-						cnt += 1
-					}
-					i += 1
-				}
-			}
-			_ => return .None
-		}
-		if cnt == 0 {
-			.None
-		} else {
-			.Some(acc / cnt as F64)
+			.Int64 => AggMeanI64(self.int64Data, self.validity)
+			.Float64 => AggMeanF64(self.float64Data, self.validity)
+			_ => .None
 		}
 	}
 
@@ -1357,90 +1299,20 @@ def Series {
 	/// Returns the minimum non-null numeric value as `F64`.
 
 	pub fun Min(self) -> ?F64 {
-		let valid = self.validity
-		let n = valid.Len()
-		var best: F64 = 0.0
-		var found = false
 		match self.dtype {
-			.Int64 => {
-				let raw = self.int64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						let v = raw[i] as F64
-						if !found || v < best {
-							best = v
-							found = true
-						}
-					}
-					i += 1
-				}
-			}
-			.Float64 => {
-				let raw = self.float64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						let v = raw[i]
-						if !found || v < best {
-							best = v
-							found = true
-						}
-					}
-					i += 1
-				}
-			}
-			_ => return .None
-		}
-		if found {
-			.Some(best)
-		} else {
-			.None
+			.Int64 => AggMinI64(self.int64Data, self.validity)
+			.Float64 => AggMinF64(self.float64Data, self.validity)
+			_ => .None
 		}
 	}
 
 	/// Returns the maximum non-null numeric value as `F64`.
 
 	pub fun Max(self) -> ?F64 {
-		let valid = self.validity
-		let n = valid.Len()
-		var best: F64 = 0.0
-		var found = false
 		match self.dtype {
-			.Int64 => {
-				let raw = self.int64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						let v = raw[i] as F64
-						if !found || v > best {
-							best = v
-							found = true
-						}
-					}
-					i += 1
-				}
-			}
-			.Float64 => {
-				let raw = self.float64Data
-				var i: I64 = 0
-				for i < n {
-					if valid[i] {
-						let v = raw[i]
-						if !found || v > best {
-							best = v
-							found = true
-						}
-					}
-					i += 1
-				}
-			}
-			_ => return .None
-		}
-		if found {
-			.Some(best)
-		} else {
-			.None
+			.Int64 => AggMaxI64(self.int64Data, self.validity)
+			.Float64 => AggMaxF64(self.float64Data, self.validity)
+			_ => .None
 		}
 	}
 
