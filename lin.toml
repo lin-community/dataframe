@@ -1,6 +1,6 @@
 [package]
 name = "dataframe"
-version = "0.2.4"
+version = "0.2.5"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin columnar DataFrame, Series, CSV/NDJSON codecs, and Apache Parquet Pro (Thrift Compact, RLE_DICTIONARY, DATA_PAGE_V2, RowGroup Statistics/Pushdown, Snappy/Gzip/Zstd/LZ4_RAW) reader/writer."
@@ -8,6 +8,6 @@ description_zh = "纯 Lin 实现的列式 DataFrame、Series、CSV/NDJSON 编解
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/gzip" = ">=0.2.4"
+"lin-community/gzip" = ">=0.3.0"
 "lin-community/lz4" = ">=0.1.1"
 zstd_pure = { pkg = "lin-community/zstd-pure", version = ">=0.1.4" }

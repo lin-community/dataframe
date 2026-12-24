@@ -57,7 +57,7 @@ pub fun ParquetDecompressPageRange(codec: ParquetCompression, data: List[U8], st
 			let comp = CopySliceToList(data, start, compSize)
 			let decomp = match gzip.GzipDecompressWithLimit(comp, limit) {
 				.Ok(b) => b
-				.Err(msg) => return .Err(DataFrameError.ParquetError("GZIP page decompression failed: " + msg))
+				.Err(e) => return .Err(DataFrameError.ParquetError("GZIP page decompression failed: " + e.ToString()))
 			}
 			if decomp.Len() != uncompSize {
 				return .Err(DataFrameError.ParquetError("GZIP decompressed page size does not match PageHeader"))
