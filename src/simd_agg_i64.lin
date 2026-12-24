@@ -10,6 +10,7 @@ fun SimdMaxF64Dense(raw: List[F64]) -> F64 {
 	var sawNaN = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; `F64x4`/`F64x2` loads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`), and scalar tail reads stay in `[0, n)`.
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0
@@ -94,6 +95,7 @@ fun SimdSumI64Dense(raw: List[I64]) -> F64 {
 	var handled = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; all `*(p + k)` reads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`, `i < n`).
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0
@@ -170,6 +172,7 @@ fun SimdMinI64Dense(raw: List[I64]) -> F64 {
 	var handled = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; all `*(p + k)` reads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`, `i < n`).
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0
@@ -256,6 +259,7 @@ fun SimdMaxI64Dense(raw: List[I64]) -> F64 {
 	var handled = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; all `*(p + k)` reads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`, `i < n`).
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0

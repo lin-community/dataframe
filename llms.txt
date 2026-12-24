@@ -28,6 +28,19 @@ Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summa
 - `pub fun CsvOptions.Default() -> CsvOptions`
 - `pub struct DataFrame { /* private fields */ }` — Columnar two-dimensional table composed of equal-length named `Series`.
 - `pub struct GroupBy { /* private fields */ }` — Intermediate grouping view returned by `DataFrame.GroupBy`.
+- `pub fun GroupBy.Agg(self, specs: List[AggSpec]) -> Result[DataFrame,DataFrameError]` — Aggregates each group according to `specs` (`Count`, `Sum`, `Mean`, `Min`, `Max`).
+- `pub fun DataFrame.ToTableString(self) -> String`
+- `pub fun DataFrame.ToCsv(self) -> String` — Serializes this `DataFrame` to RFC 4180 CSV using default options.
+- `pub fun DataFrame.ToCsvWith(self, opts: CsvOptions) -> String` — Serializes this `DataFrame` to CSV according to `opts`.
+- `pub fun DataFrame.FromCsv(input: String) -> Result[DataFrame,DataFrameError]` — Parses an RFC 4180 CSV string into a `DataFrame` with automatic type inference.
+- `pub fun DataFrame.FromCsvWith(input: String, opts: CsvOptions) -> Result[DataFrame,DataFrameError]` — Parses a CSV string into a `DataFrame` according to `opts`.
+- `pub fun DataFrame.ToJsonLines(self) -> String` — Serializes this `DataFrame` as newline-delimited JSON (NDJSON), one JSON object per row.
+- `pub fun DataFrame.FromJsonLines(input: String) -> Result[DataFrame,DataFrameError]` — Parses newline-delimited JSON (NDJSON) objects into a typed `DataFrame`.
+- `pub fun DataFrame.ToParquet(self) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format (Snappy-compressed by default).
+- `pub fun DataFrame.ToParquetWith(self, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format with explicit options.
+- `pub fun DataFrame.FromParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer into a `DataFrame`.
+- `pub fun DataFrame.FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit read options (projection, predicate pushdown, row-group memory limit).
+- `pub fun DataFrame.FromParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit options and returns RowGroup pruning statistics.
 - `pub fun DataFrame.Empty() -> DataFrame` — Creates an empty `DataFrame` with 0 columns and 0 rows.
 - `pub fun DataFrame.New(columns: List[Series]) -> Result[DataFrame,DataFrameError]` — Creates a `DataFrame` from a list of named `Series`, validating unique names and equal row counts.
 - `pub fun DataFrame.NumRows(self) -> I64` — Returns the number of rows.
@@ -55,19 +68,6 @@ Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summa
 - `pub fun DataFrame.LeftJoin(self, right: DataFrame, onCol: String) -> Result[DataFrame,DataFrameError]` — Performs a left outer equi-join with `right` on shared column `onCol`.
 - `pub fun DataFrame.LeftJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> Result[DataFrame,DataFrameError]` — Performs a left outer equi-join matching `self[leftKey]` with `right[rightKey]`.
 - `pub fun DataFrame.Describe(self) -> DataFrame` — Computes summary statistics (`count`, `nulls`, `mean`, `std`, `min`, `max`) for all numeric columns.
-- `pub fun DataFrame.ToTableString(self) -> String`
-- `pub fun DataFrame.ToCsv(self) -> String` — Serializes this `DataFrame` to RFC 4180 CSV using default options.
-- `pub fun DataFrame.ToCsvWith(self, opts: CsvOptions) -> String` — Serializes this `DataFrame` to CSV according to `opts`.
-- `pub fun DataFrame.FromCsv(input: String) -> Result[DataFrame,DataFrameError]` — Parses an RFC 4180 CSV string into a `DataFrame` with automatic type inference.
-- `pub fun DataFrame.FromCsvWith(input: String, opts: CsvOptions) -> Result[DataFrame,DataFrameError]` — Parses a CSV string into a `DataFrame` according to `opts`.
-- `pub fun DataFrame.ToJsonLines(self) -> String` — Serializes this `DataFrame` as newline-delimited JSON (NDJSON), one JSON object per row.
-- `pub fun DataFrame.FromJsonLines(input: String) -> Result[DataFrame,DataFrameError]` — Parses newline-delimited JSON (NDJSON) objects into a typed `DataFrame`.
-- `pub fun DataFrame.ToParquet(self) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format (Snappy-compressed by default).
-- `pub fun DataFrame.ToParquetWith(self, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format with explicit options.
-- `pub fun DataFrame.FromParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer into a `DataFrame`.
-- `pub fun DataFrame.FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit read options (projection, predicate pushdown, row-group memory limit).
-- `pub fun DataFrame.FromParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit options and returns RowGroup pruning statistics.
-- `pub fun GroupBy.Agg(self, specs: List[AggSpec]) -> Result[DataFrame,DataFrameError]` — Aggregates each group according to `specs` (`Count`, `Sum`, `Mean`, `Min`, `Max`).
 - `pub enum DataFrameErrorKind { ColumnNotFound DuplicateColumn LengthMismatch TypeMismatch InvalidArgument IndexOutOfBounds ParseError ThriftError SnappyError ParquetError }` — Classification of errors returned by `dataframe` APIs.
 - `pub fun DataFrameErrorKind.ToString(self) -> String`
 - `pub struct DataFrameError { pub kind: DataFrameErrorKind pub message: String }` — Structured error value returned across `dataframe`.
@@ -131,14 +131,6 @@ Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summa
 - `pub fun ParquetCompressPage(codec: ParquetCompression, src: List[U8]) -> Result[List[U8],DataFrameError]` — Compresses a Parquet page payload using `codec`.
 - `pub fun ParquetDecompressPageRange(codec: ParquetCompression, data: List[U8], start: I64, compSize: I64, uncompSize: I64, maxBytes: I64) -> Result[List[U8],DataFrameError]` — Decompresses a Parquet page payload slice `data[start .. start + compSize]` with a strict
 - `pub struct ParquetDictionaryPageHeader { pub numValues: I32 pub encoding: I32 pub isSorted: Bool }` — Decoded Parquet `DictionaryPageHeader` (`parquet.thrift`).
-- `pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8]` — Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
-- `pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> Result[List[U32],DataFrameError]` — Decodes `count` integers from Parquet's RLE/Bit-Packing Hybrid byte stream.
-- `pub fun WriteParquet(df: DataFrame) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer with default options (Snappy compression).
-- `pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer according to `opts`.
-- `pub fun ReadParquetMetaData(data: List[U8]) -> Result[ParquetFileMetaData,DataFrameError]` — Validates Parquet magic bytes and decodes the Thrift `FileMetaData` footer without copying footer bytes.
-- `pub fun ReadParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes a standard Apache Parquet file buffer into a `DataFrame`.
-- `pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet file buffer with optional column projection, predicate pushdown, and row-group memory limits.
-- `pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet file buffer with options and returns both the `DataFrame` and RowGroup pruning statistics.
 - `pub enum ParquetFilterOp { Eq NotEq Lt LtEq Gt GtEq IsNull IsNotNull }` — Comparison operator for RowGroup-level Predicate Pushdown against Parquet `Statistics`.
 - `pub struct ParquetPredicate { pub column: String pub op: ParquetFilterOp pub value: Scalar }` — Column filter predicate evaluated against RowGroup `Statistics` to skip irrelevant RowGroups.
 - `pub fun ParquetPredicate.Eq(column: String, value: Scalar) -> ParquetPredicate`
@@ -151,6 +143,12 @@ Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summa
 - `pub fun ParquetPredicate.IsNotNull(column: String) -> ParquetPredicate`
 - `pub struct ParquetReadStats { pub totalRowGroups: I64 pub readRowGroups: I64 pub skippedRowGroups: I64 pub totalRowsInFile: I64 pub rowsRead: I64 }` — RowGroup pruning and row-count diagnostics returned by `ReadParquetWithStats`.
 - `pub struct ParquetReadResult { pub frame: DataFrame pub stats: ParquetReadStats }` — Result pair returned by `ReadParquetWithStats` / `DataFrame.FromParquetWithStats`.
+- `pub fun ReadParquetMetaData(data: List[U8]) -> Result[ParquetFileMetaData,DataFrameError]` — Validates Parquet magic bytes and decodes the Thrift `FileMetaData` footer without copying footer bytes.
+- `pub fun ReadParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes a standard Apache Parquet file buffer into a `DataFrame`.
+- `pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet file buffer with optional column projection, predicate pushdown, and row-group memory limits.
+- `pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet file buffer with options and returns both the `DataFrame` and RowGroup pruning statistics.
+- `pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8]` — Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
+- `pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> Result[List[U32],DataFrameError]` — Decodes `count` integers from Parquet's RLE/Bit-Packing Hybrid byte stream.
 - `pub struct ParquetStatistics { pub hasNullCount: Bool pub nullCount: I64 pub hasMinValue: Bool pub minValue: List[U8] pub hasMaxValue: Bool pub maxValue: List[U8] pub isMinValueExact: Bool pub isMaxValueExact: Bool }` — Column chunk `Statistics` (`parquet.thrift`) holding canonical `min_value`, `max_value`, and `null_count`.
 - `pub fun ParquetStatistics.MinInt64(self) -> Option[I64]`
 - `pub fun ParquetStatistics.MaxInt64(self) -> Option[I64]`
@@ -164,6 +162,8 @@ Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summa
 - `pub fun ParquetStatistics.MaxBinary(self) -> Option[List[U8]]`
 - `pub fun ComputeColumnStatistics(col: Series, rowStart: I64, rowCount: I64) -> ParquetStatistics` — Computes Apache Parquet column chunk `Statistics` (`min_value`, `max_value`, `null_count`)
 - `pub struct ParquetDataPageHeaderV2 { pub numValues: I32 pub numNulls: I32 pub numRows: I32 pub encoding: I32 pub defLevelsByteLen: I32 pub repLevelsByteLen: I32 pub isCompressed: Bool }` — Decoded Parquet `DataPageHeaderV2` (`parquet.thrift`).
+- `pub fun WriteParquet(df: DataFrame) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer with default options (Snappy compression).
+- `pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer according to `opts`.
 - `pub enum DataType { Int64 Float64 Bool Utf8 Binary }` — Supported columnar physical/logical data types for `Series`.
 - `pub fun DataType.ToString(self) -> String`
 - `pub enum Scalar { Null Int64(I64) Float64(F64) Bool(Bool) Utf8(String) Binary(List[U8]) }` — Dynamically typed nullable cell value returned by row/cell accessors.

@@ -37,6 +37,7 @@ fun IsAllValidDense(valid: List[Bool]) -> Bool {
 	var allValid = true
 	let s = valid.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len() >= 3` and `SizeOf[Bool]() == 1`; `U8x32.Load` requires `CanUseAvx2()` and `i + 32 <= n`, aligned `U64` reads require 8-byte alignment plus `i + 32 <= n` or `i + 8 <= n`, and byte reads stay in `[0, n)`.
 		unsafe {
 			let p = s.AsPtr() as *U8
 			var i: I64 = 0
@@ -301,6 +302,7 @@ fun SimdSumF64Dense(raw: List[F64]) -> F64 {
 	var handled = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; `F64x4`/`F64x2` loads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`), and scalar tail reads stay in `[0, n)`.
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0
@@ -377,6 +379,7 @@ fun SimdMinF64Dense(raw: List[F64]) -> F64 {
 	var sawNaN = false
 	let s = raw.AsSlice()
 	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; `F64x4`/`F64x2` loads are gated by `CanUseAvx2()`/`CanUseSimd128()` and explicit bounds (`i + 8 <= n`, `i + 4 <= n`, `i + 2 <= n`), and scalar tail reads stay in `[0, n)`.
 		unsafe {
 			let p = s.AsPtr()
 			var i: I64 = 0

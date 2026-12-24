@@ -125,6 +125,7 @@ def Scalar: ToString {
 
 /// Reinterprets an IEEE-754 `F32` as its raw 32-bit unsigned bit pattern.
 pub fun F32ToBits(v: F32) -> U32 {
+	// SAFETY: `F32` and `U32` are both 4 bytes; every bit pattern is valid for `U32`.
 	unsafe {
 		mem.BitCast[U32, F32](v)
 	}
@@ -132,6 +133,7 @@ pub fun F32ToBits(v: F32) -> U32 {
 
 /// Reinterprets a raw 32-bit unsigned bit pattern as an IEEE-754 `F32`.
 pub fun F32FromBits(bits: U32) -> F32 {
+	// SAFETY: `U32` and `F32` are both 4 bytes; every bit pattern is valid IEEE-754 `F32` (including NaN payloads).
 	unsafe {
 		mem.BitCast[F32, U32](bits)
 	}
@@ -139,6 +141,7 @@ pub fun F32FromBits(bits: U32) -> F32 {
 
 /// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned bit pattern.
 pub fun F64ToBits(v: F64) -> U64 {
+	// SAFETY: `F64` and `U64` are both 8 bytes; every bit pattern is valid for `U64`.
 	unsafe {
 		mem.BitCast[U64, F64](v)
 	}
@@ -146,6 +149,7 @@ pub fun F64ToBits(v: F64) -> U64 {
 
 /// Reinterprets a raw 64-bit unsigned bit pattern as an IEEE-754 `F64`.
 pub fun F64FromBits(bits: U64) -> F64 {
+	// SAFETY: `U64` and `F64` are both 8 bytes; every bit pattern is valid IEEE-754 `F64` (including NaN payloads).
 	unsafe {
 		mem.BitCast[F64, U64](bits)
 	}
