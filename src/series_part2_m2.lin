@@ -1,0 +1,506 @@
+import core.math
+import core.mem
+import std.encoding
+
+def Series {
+	pub fun Get(self, idx: I64) -> Scalar ! DataFrameError {
+		if idx < 0 || idx >= self.Len() {
+			return .Err(DataFrameError.IndexOutOfBounds("series index out of bounds"))
+		}
+		if !self.validity[idx] { return .Ok(.Null) }
+		match self.dtype {
+			.Int64 => .Ok(.Int64(self.int64Data[idx]))
+			.Float64 => .Ok(.Float64(self.float64Data[idx]))
+			.Bool => .Ok(.Bool(self.boolData[idx]))
+			.Utf8 => .Ok(.Utf8(self.utf8Data[idx]))
+			.Binary => .Ok(.Binary(CloneBytes(self.binaryData[idx])))
+		}
+	}
+
+	/// Returns the optional `I64` at `idx` (`.None` if null, wrong type, or out of bounds).
+
+	pub fun GetInt64(self, idx: I64) -> ?I64 {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		match self.dtype {
+			.Int64 => .Some(self.int64Data[idx])
+			_ => .None
+		}
+	}
+
+	/// Returns the optional `F64` at `idx` (also converts `Int64` if called on `Int64` series).
+
+	pub fun GetFloat64(self, idx: I64) -> ?F64 {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		match self.dtype {
+			.Float64 => .Some(self.float64Data[idx])
+			.Int64 => .Some(self.int64Data[idx] as F64)
+			_ => .None
+		}
+	}
+
+	/// Returns the optional `Bool` at `idx`.
+
+	pub fun GetBool(self, idx: I64) -> ?Bool {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		match self.dtype {
+			.Bool => .Some(self.boolData[idx])
+			_ => .None
+		}
+	}
+
+	/// Returns the optional `String` at `idx`.
+
+	pub fun GetUtf8(self, idx: I64) -> ?String {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		match self.dtype {
+			.Utf8 => .Some(self.utf8Data[idx])
+			_ => .None
+		}
+	}
+
+	/// Returns the optional `List[U8]` at `idx`.
+
+	pub fun GetBinary(self, idx: I64) -> ?List[U8] {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		match self.dtype {
+			.Binary => .Some(CloneBytes(self.binaryData[idx]))
+			_ => .None
+		}
+	}
+
+	/// Formats row `idx` as a human-readable string (`"null"` when missing).
+
+	pub fun FormatValue(self, idx: I64) -> String {
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return "null" }
+		match self.dtype {
+			.Int64 => {
+				let sb = StringBuilder.New()
+				sb.AppendI64(self.int64Data[idx])
+				sb.Build()
+			}
+			.Float64 => FormatF64Clean(self.float64Data[idx])
+			.Bool => if self.boolData[idx] { "true" } else { "false" }
+			.Utf8 => self.utf8Data[idx]
+			.Binary => "0x" + BytesToHex(self.binaryData[idx])
+		}
+	}
+
+	/// Returns a slice `[offset, offset + length)` clamped to valid bounds without intermediate index allocation.
+
+	pub fun Slice(self, offset: I64, length: I64) -> Series {
+		let n = self.Len()
+		let start = if offset < 0 {
+			0
+		} else if offset > n {
+			n
+		} else {
+			offset
+		}
+		let len = if length < 0 { 0 } else { length }
+		let end = if start + len > n { n } else { start + len }
+		let srcValid = self.validity
+		let span = end - start
+		let valid: List[Bool] = List[Bool].WithCapacity(span)
+		match self.dtype {
+			.Int64 => {
+				let src = self.int64Data
+				let d: List[I64] = List[I64].WithCapacity(span)
+				var i = start
+				for i < end {
+					valid.Push(srcValid[i])
+					d.Push(src[i])
+					i += 1
+				}
+				SeriesFromInt64Raw(self.name, d, valid)
+			}
+			.Float64 => {
+				let src = self.float64Data
+				let d: List[F64] = List[F64].WithCapacity(span)
+				var i = start
+				for i < end {
+					valid.Push(srcValid[i])
+					d.Push(src[i])
+					i += 1
+				}
+				SeriesFromFloat64Raw(self.name, d, valid)
+			}
+			.Bool => {
+				let src = self.boolData
+				let d: List[Bool] = List[Bool].WithCapacity(span)
+				var i = start
+				for i < end {
+					valid.Push(srcValid[i])
+					d.Push(src[i])
+					i += 1
+				}
+				SeriesFromBoolRaw(self.name, d, valid)
+			}
+			.Utf8 => {
+				let src = self.utf8Data
+				let d: List[String] = List[String].WithCapacity(span)
+				var i = start
+				for i < end {
+					valid.Push(srcValid[i])
+					d.Push(src[i])
+					i += 1
+				}
+				SeriesFromUtf8Raw(self.name, d, valid)
+			}
+			.Binary => {
+				let src = self.binaryData
+				let d: List[List[U8]] = List[List[U8]].WithCapacity(span)
+				var i = start
+				for i < end {
+					let ok = srcValid[i]
+					valid.Push(ok)
+					if ok {
+						d.Push(CloneBytes(src[i]))
+					} else {
+						d.Push([])
+					}
+					i += 1
+				}
+				SeriesFromBinaryRaw(self.name, d, valid)
+			}
+		}
+	}
+
+	/// Gathers rows according to `indices` (negative indices produce null slots).
+
+	pub fun Take(self, indices: List[I64]) -> Series {
+		let srcValid = self.validity
+		let n = srcValid.Len()
+		let m = indices.Len()
+		let valid: List[Bool] = List[Bool].WithCapacity(m)
+		match self.dtype {
+			.Int64 => {
+				let src = self.int64Data
+				let d: List[I64] = List[I64].WithCapacity(m)
+				var i: I64 = 0
+				for i < m {
+					let idx = indices[i]
+					if idx < 0 || idx >= n || !srcValid[idx] {
+						d.Push(0)
+						valid.Push(false)
+					} else {
+						d.Push(src[idx])
+						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromInt64Raw(self.name, d, valid)
+			}
+			.Float64 => {
+				let src = self.float64Data
+				let d: List[F64] = List[F64].WithCapacity(m)
+				var i: I64 = 0
+				for i < m {
+					let idx = indices[i]
+					if idx < 0 || idx >= n || !srcValid[idx] {
+						d.Push(0.0)
+						valid.Push(false)
+					} else {
+						d.Push(src[idx])
+						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromFloat64Raw(self.name, d, valid)
+			}
+			.Bool => {
+				let src = self.boolData
+				let d: List[Bool] = List[Bool].WithCapacity(m)
+				var i: I64 = 0
+				for i < m {
+					let idx = indices[i]
+					if idx < 0 || idx >= n || !srcValid[idx] {
+						d.Push(false)
+						valid.Push(false)
+					} else {
+						d.Push(src[idx])
+						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromBoolRaw(self.name, d, valid)
+			}
+			.Utf8 => {
+				let src = self.utf8Data
+				let d: List[String] = List[String].WithCapacity(m)
+				var i: I64 = 0
+				for i < m {
+					let idx = indices[i]
+					if idx < 0 || idx >= n || !srcValid[idx] {
+						d.Push("")
+						valid.Push(false)
+					} else {
+						d.Push(src[idx])
+						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromUtf8Raw(self.name, d, valid)
+			}
+			.Binary => {
+				let src = self.binaryData
+				let d: List[List[U8]] = List[List[U8]].WithCapacity(m)
+				var i: I64 = 0
+				for i < m {
+					let idx = indices[i]
+					if idx < 0 || idx >= n || !srcValid[idx] {
+						d.Push([])
+						valid.Push(false)
+					} else {
+						d.Push(CloneBytes(src[idx]))
+						valid.Push(true)
+					}
+					i += 1
+				}
+				SeriesFromBinaryRaw(self.name, d, valid)
+			}
+		}
+	}
+
+	// Internal typed mask gather used by `DataFrame.Filter`/`DataFrame.FilterByMask` to avoid
+	// materializing an intermediate row-index list. Caller guarantees `mask.Len() == self.Len()`
+	// and supplies the exact kept-row count so each output column allocates once.
+	fun FilterMask(self, mask: List[Bool], kept: I64) -> Series {
+		let srcValid = self.validity
+		let n = srcValid.Len()
+		let valid = List[Bool].WithCapacity(kept)
+		match self.dtype {
+			.Int64 => {
+				let src = self.int64Data
+				let d = List[I64].WithCapacity(kept)
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { 0 })
+					}
+					i += 1
+				}
+				SeriesFromInt64Raw(self.name, d, valid)
+			}
+			.Float64 => {
+				let src = self.float64Data
+				let d = List[F64].WithCapacity(kept)
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { 0.0 })
+					}
+					i += 1
+				}
+				SeriesFromFloat64Raw(self.name, d, valid)
+			}
+			.Bool => {
+				let src = self.boolData
+				let d = List[Bool].WithCapacity(kept)
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { false })
+					}
+					i += 1
+				}
+				SeriesFromBoolRaw(self.name, d, valid)
+			}
+			.Utf8 => {
+				let src = self.utf8Data
+				let d = List[String].WithCapacity(kept)
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						d.Push(if ok { src[i] } else { "" })
+					}
+					i += 1
+				}
+				SeriesFromUtf8Raw(self.name, d, valid)
+			}
+			.Binary => {
+				let src = self.binaryData
+				let d = List[List[U8]].WithCapacity(kept)
+				var i: I64 = 0
+				for i < n {
+					if mask[i] {
+						let ok = srcValid[i]
+						valid.Push(ok)
+						if ok {
+							d.Push(CloneBytes(src[i]))
+						} else {
+							d.Push([])
+						}
+					}
+					i += 1
+				}
+				SeriesFromBinaryRaw(self.name, d, valid)
+			}
+		}
+	}
+
+	/// Compares two rows `i` and `j`, placing nulls strictly last regardless of sort direction.
+	/// Returns `< 0`, `0`, or `> 0`.
+
+	pub fun CompareRows(self, i: I64, j: I64, ascending: Bool) -> I64 {
+		let nullI = !self.validity[i]
+		let nullJ = !self.validity[j]
+		if nullI && nullJ { return 0 }
+		if nullI { return 1 }
+		if nullJ { return -1 }
+
+		var cmp: I64 = 0
+		match self.dtype {
+			.Int64 => {
+				let a = self.int64Data[i]
+				let b = self.int64Data[j]
+				cmp = if a < b {
+					-1
+				} else if a > b {
+					1
+				} else {
+					0
+				}
+			}
+			.Float64 => {
+				let a = self.float64Data[i]
+				let b = self.float64Data[j]
+				let nanA = IsF64NaN(a)
+				let nanB = IsF64NaN(b)
+				if nanA && nanB {
+					cmp = 0
+				} else if nanA {
+					return 1
+				} else if nanB {
+					return -1
+				} else {
+					cmp = if a < b {
+						-1
+					} else if a > b {
+						1
+					} else {
+						0
+					}
+				}
+			}
+			.Bool => {
+				let a = self.boolData[i]
+				let b = self.boolData[j]
+				cmp = if a == b {
+					0
+				} else if !a && b {
+					-1
+				} else {
+					1
+				}
+			}
+			.Utf8 => {
+				cmp = CompareStrings(self.utf8Data[i], self.utf8Data[j])
+			}
+			.Binary => {
+				cmp = CompareBytes(self.binaryData[i], self.binaryData[j])
+			}
+		}
+		if ascending {
+			cmp
+		} else {
+			0 - cmp
+		}
+	}
+
+	/// Computes the sum of non-null numeric entries as `F64`, or `.None` if non-numeric or all null.
+
+	pub fun Sum(self) -> ?F64 {
+		match self.dtype {
+			.Int64 => AggSumI64(self.int64Data, self.validity)
+			.Float64 => AggSumF64(self.float64Data, self.validity)
+			_ => .None
+		}
+	}
+
+	/// Computes the arithmetic mean of non-null numeric entries as `F64`.
+
+	pub fun Mean(self) -> ?F64 {
+		match self.dtype {
+			.Int64 => AggMeanI64(self.int64Data, self.validity)
+			.Float64 => AggMeanF64(self.float64Data, self.validity)
+			_ => .None
+		}
+	}
+
+	/// Computes the sample standard deviation (`ddof = 1`, or `0.0` for single value) of numeric entries.
+
+	pub fun Std(self) -> ?F64 {
+		let meanOpt = self.Mean()
+		match meanOpt {
+			.None => .None
+			.Some(mu) => {
+				let valid = self.validity
+				let n = valid.Len()
+				var sumSq: F64 = 0.0
+				var cnt: I64 = 0
+				match self.dtype {
+					.Int64 => {
+						let raw = self.int64Data
+						var i: I64 = 0
+						for i < n {
+							if valid[i] {
+								let d = raw[i] as F64 - mu
+								sumSq += d * d
+								cnt += 1
+							}
+							i += 1
+						}
+					}
+					.Float64 => {
+						let raw = self.float64Data
+						var i: I64 = 0
+						for i < n {
+							if valid[i] {
+								let d = raw[i] - mu
+								sumSq += d * d
+								cnt += 1
+							}
+							i += 1
+						}
+					}
+					_ => return .None
+				}
+				if cnt <= 1 { return .Some(0.0) }
+				.Some(math.Sqrt(sumSq / (cnt - 1) as F64))
+			}
+		}
+	}
+
+	/// Returns the minimum non-null numeric value as `F64`.
+
+	pub fun Min(self) -> ?F64 {
+		match self.dtype {
+			.Int64 => AggMinI64(self.int64Data, self.validity)
+			.Float64 => AggMinF64(self.float64Data, self.validity)
+			_ => .None
+		}
+	}
+
+	/// Returns the maximum non-null numeric value as `F64`.
+
+	pub fun Max(self) -> ?F64 {
+		match self.dtype {
+			.Int64 => AggMaxI64(self.int64Data, self.validity)
+			.Float64 => AggMaxF64(self.float64Data, self.validity)
+			_ => .None
+		}
+	}
+
+	// Appends a collision-free canonical key fragment for row `idx`:
+	// `N;` for null, otherwise `<tag><canonicalByteLen>:<canonical>;`.
+	// Length prefixes make concatenated composite keys self-delimiting even when
+	// string values contain delimiters, semicolons, or the literal "null".
+}

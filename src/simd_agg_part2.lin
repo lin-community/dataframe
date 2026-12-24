@@ -1,0 +1,410 @@
+import core.cpu
+import core.simd
+
+fun SimdMaxF64Dense(raw: List[F64]) -> F64 {
+	let n = raw.Len()
+	let first = raw[0]
+	if IsF64NaN(first) { return first }
+	var best = first
+	var handled = false
+	var sawNaN = false
+	let s = raw.AsSlice()
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			var i: I64 = 0
+			if CanUseAvx2() {
+				var max0 = simd.F64x4.Splat(first)
+				var max1 = max0
+				for i + 8 <= n {
+					max0 = simd.F64x4.Load(p + i).Max(max0)
+					max1 = simd.F64x4.Load(p + i + 4).Max(max1)
+					i += 8
+				}
+				for i + 4 <= n {
+					max0 = simd.F64x4.Load(p + i).Max(max0)
+					i += 4
+				}
+				let m4 = max0.Max(max1)
+				var m2 = m4.lo.Max(m4.hi)
+				if i + 2 <= n {
+					m2 = simd.F64x2.Load(p + i).Max(m2)
+					i += 2
+				}
+				if IsF64NaN(m2.x0) || IsF64NaN(m2.x1) {
+					sawNaN = true
+				} else {
+					best = if m2.x1 > m2.x0 { m2.x1 } else { m2.x0 }
+					for i < n {
+						let v = *(p + i)
+						if v > best {
+							best = v
+						}
+						i += 1
+					}
+				}
+				handled = true
+			} else if CanUseSimd128() {
+				var m0 = simd.F64x2.Splat(first)
+				var m1 = m0
+				var m2 = m0
+				var m3 = m0
+				for i + 8 <= n {
+					m0 = simd.F64x2.Load(p + i).Max(m0)
+					m1 = simd.F64x2.Load(p + i + 2).Max(m1)
+					m2 = simd.F64x2.Load(p + i + 4).Max(m2)
+					m3 = simd.F64x2.Load(p + i + 6).Max(m3)
+					i += 8
+				}
+				for i + 4 <= n {
+					m0 = simd.F64x2.Load(p + i).Max(m0)
+					m1 = simd.F64x2.Load(p + i + 2).Max(m1)
+					i += 4
+				}
+				var mr = m0.Max(m1).Max(m2.Max(m3))
+				if i + 2 <= n {
+					mr = simd.F64x2.Load(p + i).Max(mr)
+					i += 2
+				}
+				if IsF64NaN(mr.x0) || IsF64NaN(mr.x1) {
+					sawNaN = true
+				} else {
+					best = if mr.x1 > mr.x0 { mr.x1 } else { mr.x0 }
+					for i < n {
+						let v = *(p + i)
+						if v > best {
+							best = v
+						}
+						i += 1
+					}
+				}
+				handled = true
+			}
+		}
+	}
+	if !handled || sawNaN { return ScalarMaxF64Dense(raw) }
+	best
+}
+
+// --- Dense I64 SIMD kernels (widened to F64 matching Series semantics) ---
+
+fun SimdSumI64Dense(raw: List[I64]) -> F64 {
+	let n = raw.Len()
+	var acc: F64 = 0.0
+	var handled = false
+	let s = raw.AsSlice()
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			var i: I64 = 0
+			if CanUseAvx2() {
+				var acc0 = simd.F64x4.Zero()
+				var acc1 = simd.F64x4.Zero()
+				for i + 8 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					let v1 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64), simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64))
+					acc0 = acc0.Add(v0)
+					acc1 = acc1.Add(v1)
+					i += 8
+				}
+				for i + 4 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					acc0 = acc0.Add(v0)
+					i += 4
+				}
+				let combined = acc0.Add(acc1)
+				var sum2 = combined.lo.Add(combined.hi)
+				if i + 2 <= n {
+					sum2 = sum2.Add(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64))
+					i += 2
+				}
+				acc = sum2.Sum()
+				for i < n {
+					acc += *(p + i) as F64
+					i += 1
+				}
+				handled = true
+			} else if CanUseSimd128() {
+				var v0 = simd.F64x2.Zero()
+				var v1 = simd.F64x2.Zero()
+				var v2 = simd.F64x2.Zero()
+				var v3 = simd.F64x2.Zero()
+				for i + 8 <= n {
+					v0 = v0.Add(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64))
+					v1 = v1.Add(simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					v2 = v2.Add(simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64))
+					v3 = v3.Add(simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64))
+					i += 8
+				}
+				for i + 4 <= n {
+					v0 = v0.Add(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64))
+					v1 = v1.Add(simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					i += 4
+				}
+				if i + 2 <= n {
+					v0 = v0.Add(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64))
+					i += 2
+				}
+				acc = v0.Add(v1).Add(v2.Add(v3)).Sum()
+				for i < n {
+					acc += *(p + i) as F64
+					i += 1
+				}
+				handled = true
+			}
+		}
+	}
+	if handled { return acc }
+	var i: I64 = 0
+	for i < n {
+		acc += raw[i] as F64
+		i += 1
+	}
+	acc
+}
+
+fun SimdMinI64Dense(raw: List[I64]) -> F64 {
+	let n = raw.Len()
+	let first = raw[0] as F64
+	var best = first
+	var handled = false
+	let s = raw.AsSlice()
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			var i: I64 = 0
+			if CanUseAvx2() {
+				var min0 = simd.F64x4.Splat(first)
+				var min1 = min0
+				for i + 8 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					let v1 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64), simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64))
+					min0 = v0.Min(min0)
+					min1 = v1.Min(min1)
+					i += 8
+				}
+				for i + 4 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					min0 = v0.Min(min0)
+					i += 4
+				}
+				let m4 = min0.Min(min1)
+				var m2 = m4.lo.Min(m4.hi)
+				if i + 2 <= n {
+					m2 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Min(m2)
+					i += 2
+				}
+				best = if m2.x1 < m2.x0 { m2.x1 } else { m2.x0 }
+				for i < n {
+					let v = *(p + i) as F64
+					if v < best {
+						best = v
+					}
+					i += 1
+				}
+				handled = true
+			} else if CanUseSimd128() {
+				var m0 = simd.F64x2.Splat(first)
+				var m1 = m0
+				var m2 = m0
+				var m3 = m0
+				for i + 8 <= n {
+					m0 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Min(m0)
+					m1 = simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64).Min(m1)
+					m2 = simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64).Min(m2)
+					m3 = simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64).Min(m3)
+					i += 8
+				}
+				for i + 4 <= n {
+					m0 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Min(m0)
+					m1 = simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64).Min(m1)
+					i += 4
+				}
+				var mr = m0.Min(m1).Min(m2.Min(m3))
+				if i + 2 <= n {
+					mr = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Min(mr)
+					i += 2
+				}
+				best = if mr.x1 < mr.x0 { mr.x1 } else { mr.x0 }
+				for i < n {
+					let v = *(p + i) as F64
+					if v < best {
+						best = v
+					}
+					i += 1
+				}
+				handled = true
+			}
+		}
+	}
+	if handled { return best }
+	var i: I64 = 1
+	for i < n {
+		let v = raw[i] as F64
+		if v < best {
+			best = v
+		}
+		i += 1
+	}
+	best
+}
+
+fun SimdMaxI64Dense(raw: List[I64]) -> F64 {
+	let n = raw.Len()
+	let first = raw[0] as F64
+	var best = first
+	var handled = false
+	let s = raw.AsSlice()
+	fixed (s) {
+		unsafe {
+			let p = s.AsPtr()
+			var i: I64 = 0
+			if CanUseAvx2() {
+				var max0 = simd.F64x4.Splat(first)
+				var max1 = max0
+				for i + 8 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					let v1 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64), simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64))
+					max0 = v0.Max(max0)
+					max1 = v1.Max(max1)
+					i += 8
+				}
+				for i + 4 <= n {
+					let v0 = simd.F64x4.FromHalves(simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64), simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64))
+					max0 = v0.Max(max0)
+					i += 4
+				}
+				let m4 = max0.Max(max1)
+				var m2 = m4.lo.Max(m4.hi)
+				if i + 2 <= n {
+					m2 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Max(m2)
+					i += 2
+				}
+				best = if m2.x1 > m2.x0 { m2.x1 } else { m2.x0 }
+				for i < n {
+					let v = *(p + i) as F64
+					if v > best {
+						best = v
+					}
+					i += 1
+				}
+				handled = true
+			} else if CanUseSimd128() {
+				var m0 = simd.F64x2.Splat(first)
+				var m1 = m0
+				var m2 = m0
+				var m3 = m0
+				for i + 8 <= n {
+					m0 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Max(m0)
+					m1 = simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64).Max(m1)
+					m2 = simd.F64x2.New(*(p + i + 4) as F64, *(p + i + 5) as F64).Max(m2)
+					m3 = simd.F64x2.New(*(p + i + 6) as F64, *(p + i + 7) as F64).Max(m3)
+					i += 8
+				}
+				for i + 4 <= n {
+					m0 = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Max(m0)
+					m1 = simd.F64x2.New(*(p + i + 2) as F64, *(p + i + 3) as F64).Max(m1)
+					i += 4
+				}
+				var mr = m0.Max(m1).Max(m2.Max(m3))
+				if i + 2 <= n {
+					mr = simd.F64x2.New(*(p + i) as F64, *(p + i + 1) as F64).Max(mr)
+					i += 2
+				}
+				best = if mr.x1 > mr.x0 { mr.x1 } else { mr.x0 }
+				for i < n {
+					let v = *(p + i) as F64
+					if v > best {
+						best = v
+					}
+					i += 1
+				}
+				handled = true
+			}
+		}
+	}
+	if handled { return best }
+	var i: I64 = 1
+	for i < n {
+		let v = raw[i] as F64
+		if v > best {
+			best = v
+		}
+		i += 1
+	}
+	best
+}
+
+// --- Dispatch entry points for `Series` ---
+
+fun AggSumF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdSumF64Dense(raw))
+	}
+	ScalarSumF64(raw, valid)
+}
+
+fun AggMeanF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdSumF64Dense(raw) / n as F64)
+	}
+	ScalarMeanF64(raw, valid)
+}
+
+fun AggMinF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdMinF64Dense(raw))
+	}
+	ScalarMinF64(raw, valid)
+}
+
+fun AggMaxF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdMaxF64Dense(raw))
+	}
+	ScalarMaxF64(raw, valid)
+}
+
+fun AggSumI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdSumI64Dense(raw))
+	}
+	ScalarSumI64(raw, valid)
+}
+
+fun AggMeanI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdSumI64Dense(raw) / n as F64)
+	}
+	ScalarMeanI64(raw, valid)
+}
+
+fun AggMinI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdMinI64Dense(raw))
+	}
+	ScalarMinI64(raw, valid)
+}
+
+fun AggMaxI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
+	let n = valid.Len()
+	if n == 0 { return .None }
+	if n >= SIMD_AGG_MIN_LEN && CanUseSimd128() && IsAllValidDense(valid) {
+		return .Some(SimdMaxI64Dense(raw))
+	}
+	ScalarMaxI64(raw, valid)
+}

@@ -1,0 +1,7 @@
+import dataframe
+
+pub fun Main() -> I64 {
+	let s = dataframe.Series.FromFloat64("x", [1.0, 2.0, 3.0, 4.0])
+	Println("len=" + s.Len().ToString())
+	0
+}

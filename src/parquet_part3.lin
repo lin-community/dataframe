@@ -1,0 +1,537 @@
+import core.bits
+
+fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrameError {
+	let encs: List[I32] = []
+	let paths: List[String] = []
+	var cm = ParquetColumnMetaData{
+		physType: 0 as I32
+		encodings: encs
+		pathInSchema: paths
+		codec: 0 as I32
+		numValues: 0
+		totalUncompressedSize: 0
+		totalCompressedSize: 0
+		dataPageOffset: 0
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // ColumnMetaData.type
+				cm.physType = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_LIST { // ColumnMetaData.encodings
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					cm.encodings.Push(try r.ReadI32())
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_LIST { // ColumnMetaData.path_in_schema
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					cm.pathInSchema.Push(try r.ReadString())
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_I32 { // ColumnMetaData.codec
+				cm.codec = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.num_values
+				cm.numValues = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.total_uncompressed_size
+				cm.totalUncompressedSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			7 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.total_compressed_size
+				cm.totalCompressedSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			9 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.data_page_offset
+				cm.dataPageOffset = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			11 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.dictionary_page_offset
+				cm.dictionaryPageOffset = try r.ReadI64()
+				cm.hasDictionaryPageOffset = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			12 => if fh.fieldType == THRIFT_STRUCT { // ColumnMetaData.statistics
+				cm.statistics = try ReadParquetStatistics(var r)
+				cm.hasStatistics = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cm)
+}
+
+fun ReadColumnChunk(var r: ThriftReader) -> ParquetColumnChunk ! DataFrameError {
+	var cc = ParquetColumnChunk{
+		fileOffset: 0
+		hasMetaData: false
+		metaData: ParquetColumnMetaData{
+			physType: 0 as I32
+			encodings: []
+			pathInSchema: []
+			codec: 0 as I32
+			numValues: 0
+			totalUncompressedSize: 0
+			totalCompressedSize: 0
+			dataPageOffset: 0
+		}
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			2 => if fh.fieldType == THRIFT_I64 { // ColumnChunk.file_offset
+				cc.fileOffset = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_STRUCT { // ColumnChunk.meta_data
+				cc.metaData = try ReadColumnMetaData(var r)
+				cc.hasMetaData = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cc)
+}
+
+fun ReadRowGroup(var r: ThriftReader) -> ParquetRowGroup ! DataFrameError {
+	let cols: List[ParquetColumnChunk] = []
+	var rg = ParquetRowGroup{ columns: cols; totalByteSize: 0; numRows: 0 }
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_LIST { // RowGroup.columns
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					rg.columns.Push(try ReadColumnChunk(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I64 { // RowGroup.total_byte_size
+				rg.totalByteSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I64 { // RowGroup.num_rows
+				rg.numRows = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(rg)
+}
+
+fun ReadFileMetaData(var r: ThriftReader) -> ParquetFileMetaData ! DataFrameError {
+	let schema: List[ParquetSchemaElement] = []
+	let rowGroups: List[ParquetRowGroup] = []
+	var meta = ParquetFileMetaData{
+		version: 1 as I32
+		schema: schema
+		numRows: 0
+		rowGroups: rowGroups
+		createdBy: ""
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // FileMetaData.version
+				meta.version = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_LIST { // FileMetaData.schema
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					meta.schema.Push(try ReadSchemaElement(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I64 { // FileMetaData.num_rows
+				meta.numRows = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_LIST { // FileMetaData.row_groups
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					meta.rowGroups.Push(try ReadRowGroup(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_BINARY { // FileMetaData.created_by
+				meta.createdBy = try r.ReadString()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(meta)
+}
+
+// --- Parquet PLAIN Page Encoding & Decoding ---
+
+fun ParquetPhysTypeForDType(dt: DataType) -> I32 {
+	match dt {
+		.Int64 => PQ_TYPE_INT64
+		.Float64 => PQ_TYPE_DOUBLE
+		.Bool => PQ_TYPE_BOOLEAN
+		.Utf8 => PQ_TYPE_BYTE_ARRAY
+		.Binary => PQ_TYPE_BYTE_ARRAY
+	}
+}
+
+fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U8] {
+	let defLevels = List[U32].WithCapacity(rowCount)
+	var i: I64 = 0
+	for i < rowCount {
+		let r = rowStart + i
+		defLevels.Push(if col.validity[r] { 1u32 } else { 0u32 })
+		i += 1
+	}
+	let rleBytes = EncodeRleHybrid(defLevels, 1)
+	let estCap = 4 + rleBytes.Len() + (match col.dtype {
+		.Int64 | .Float64 => rowCount * 8
+		.Bool => (rowCount + 7) / 8 + 1
+		.Utf8 | .Binary => rowCount * 8
+	})
+	let body = List[U8].WithCapacity(estCap)
+	AppendLeU32(body, rleBytes.Len() as U32)
+	AppendBytes(body, rleBytes)
+
+	// PLAIN encoded non-null values
+	match col.dtype {
+		.Int64 => {
+			let raw = col.RawInt64View()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					AppendLeU64(body, raw[r] as U64)
+				}
+				i += 1
+			}
+		}
+		.Float64 => {
+			let raw = col.RawFloat64View()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					AppendLeU64(body, F64ToBits(raw[r]))
+				}
+				i += 1
+			}
+		}
+		.Bool => {
+			let raw = col.RawBoolView()
+			var curByte: U8 = 0u8
+			var bitPos: U8 = 0u8
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					if raw[r] {
+						curByte = curByte | 1u8 << bitPos
+					}
+					bitPos += 1u8
+					if bitPos == 8u8 {
+						body.Push(curByte)
+						curByte = 0u8
+						bitPos = 0u8
+					}
+				}
+				i += 1
+			}
+			if bitPos > 0u8 {
+				body.Push(curByte)
+			}
+		}
+		.Utf8 => {
+			let raw = col.RawUtf8View()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					let s = raw[r]
+					AppendLeU32(body, s.Len() as U32)
+					AppendStringBytes(body, s)
+				}
+				i += 1
+			}
+		}
+		.Binary => {
+			let raw = col.RawBinaryView()
+			i = 0
+			for i < rowCount {
+				let r = rowStart + i
+				if col.validity[r] {
+					let bytes = raw[r]
+					AppendLeU32(body, bytes.Len() as U32)
+					AppendBytes(body, bytes)
+				}
+				i += 1
+			}
+		}
+	}
+	body
+}
+
+fun AppendMagicPar1(out: List[U8]) {
+	out.Push(b'P')
+	out.Push(b'A')
+	out.Push(b'R')
+	out.Push(b'1')
+}
+
+fun CheckMagicPar1(data: List[U8], offset: I64) -> Bool {
+	if offset < 0 || offset + 4 > data.Len() { return false }
+	data[offset] == b'P' && data[offset + 1] == b'A' && data[offset + 2] == b'R' && data[offset + 3] == b'1'
+}
+
+/// Serializes `df` to an Apache Parquet byte buffer with default options (Snappy compression).
+pub fun WriteParquet(df: DataFrame) -> List[U8] ! DataFrameError {
+	WriteParquetWith(df, ParquetWriteOptions.Default())
+}
+
+/// Serializes `df` to an Apache Parquet byte buffer according to `opts`.
+pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] ! DataFrameError {
+	if opts.rowGroupSize <= 0 {
+		return .Err(DataFrameError.InvalidArgument("rowGroupSize must be positive"))
+	}
+	match opts.compression {
+		.Lz4 => return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 compression (codec 5) is read-only; use Lz4Raw (codec 7)"))
+		_ => {}
+	}
+
+	let out: List[U8] = []
+	AppendMagicPar1(out)
+
+	let cols = df.Columns()
+	let totalRows = df.NumRows()
+
+	// Build Parquet schema
+	let schema: List[ParquetSchemaElement] = []
+	schema.Push(ParquetSchemaElement{
+		name: "schema"
+		hasType: false
+		physType: 0 as I32
+		typeLength: 0 as I32
+		hasRepetition: false
+		repetitionType: 0 as I32
+		hasNumChildren: true
+		numChildren: cols.Len() as I32
+		hasConvertedType: false
+		convertedType: 0 as I32
+		isLogicalString: false
+	})
+
+	for col in cols {
+		let isUtf8 = match col.dtype {
+			.Utf8 => true
+			_ => false
+		}
+		schema.Push(ParquetSchemaElement{
+			name: col.name
+			hasType: true
+			physType: ParquetPhysTypeForDType(col.dtype)
+			typeLength: 0 as I32
+			hasRepetition: true
+			repetitionType: PQ_REP_OPTIONAL
+			hasNumChildren: false
+			numChildren: 0 as I32
+			hasConvertedType: isUtf8
+			convertedType: PQ_CONVERTED_UTF8
+			isLogicalString: isUtf8
+		})
+	}
+
+	// Write row groups
+	let rowGroups: List[ParquetRowGroup] = []
+	var rowStart: I64 = 0
+	for rowStart < totalRows {
+		let rem = totalRows - rowStart
+		let rgRows = if rem > opts.rowGroupSize { opts.rowGroupSize } else { rem }
+		let chunks: List[ParquetColumnChunk] = []
+		var rgByteSize: I64 = 0
+
+		for col in cols {
+			let colStats = if opts.writeStatistics { ComputeColumnStatistics(col, rowStart, rgRows) } else { ParquetStatistics{} }
+			let dictOpt = if opts.enableDictionary { TryEncodeDictColumn(col, rowStart, rgRows, opts.dictionaryMaxCardinality) } else { .None }
+
+			match dictOpt {
+				.Some(dc) => {
+					let dictPageOffset = out.Len()
+					let compDictBody = try ParquetCompressPage(opts.compression, dc.dictBody)
+					let dictHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DICTIONARY
+						uncompressedPageSize: dc.dictBody.Len() as I32
+						compressedPageSize: compDictBody.Len() as I32
+						hasDictionaryPageHeader: true
+						dictionaryPageHeader: ParquetDictionaryPageHeader{ numValues: dc.dictNumValues; encoding: PQ_ENC_PLAIN; isSorted: false }
+					}
+					var dpw = ThriftWriter.New()
+					WritePageHeader(var dpw, dictHdr)
+					let dictHdrBytes = dpw.Bytes()
+					AppendBytes(out, dictHdrBytes)
+					AppendBytes(out, compDictBody)
+
+					let dataPageOffset = out.Len()
+					let compDataBody = try ParquetCompressPage(opts.compression, dc.dataBody)
+					let pageHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DATA
+						uncompressedPageSize: dc.dataBody.Len() as I32
+						compressedPageSize: compDataBody.Len() as I32
+						hasDataPageHeader: true
+						dataPageHeader: ParquetDataPageHeader{
+							numValues: rgRows as I32
+							encoding: PQ_ENC_RLE_DICTIONARY
+							defLevelEncoding: PQ_ENC_RLE
+							repLevelEncoding: PQ_ENC_RLE
+						}
+					}
+					var pw = ThriftWriter.New()
+					WritePageHeader(var pw, pageHdr)
+					let pageHdrBytes = pw.Bytes()
+					AppendBytes(out, pageHdrBytes)
+					AppendBytes(out, compDataBody)
+
+					let totalUncomp = dictHdrBytes.Len() + dc.dictBody.Len() + pageHdrBytes.Len() + dc.dataBody.Len()
+					let totalComp = dictHdrBytes.Len() + compDictBody.Len() + pageHdrBytes.Len() + compDataBody.Len()
+					rgByteSize += totalUncomp
+
+					let encs: List[I32] = [PQ_ENC_RLE_DICTIONARY, PQ_ENC_PLAIN, PQ_ENC_RLE]
+					let pathList: List[String] = [col.name]
+					let cm = ParquetColumnMetaData{
+						physType: ParquetPhysTypeForDType(col.dtype)
+						encodings: encs
+						pathInSchema: pathList
+						codec: opts.compression.ToThriftCode()
+						numValues: rgRows
+						totalUncompressedSize: totalUncomp
+						totalCompressedSize: totalComp
+						dataPageOffset: dataPageOffset
+						hasDictionaryPageOffset: true
+						dictionaryPageOffset: dictPageOffset
+						hasStatistics: opts.writeStatistics
+						statistics: colStats
+					}
+					chunks.Push(ParquetColumnChunk{ fileOffset: dictPageOffset; hasMetaData: true; metaData: cm })
+				}
+				.None => {
+					let dataPageOffset = out.Len()
+					let uncompressedBody = EncodePlainDataPageBody(col, rowStart, rgRows)
+					let compressedBody = try ParquetCompressPage(opts.compression, uncompressedBody)
+
+					let pageHdr = ParquetPageHeader{
+						pageType: PQ_PAGE_DATA
+						uncompressedPageSize: uncompressedBody.Len() as I32
+						compressedPageSize: compressedBody.Len() as I32
+						hasDataPageHeader: true
+						dataPageHeader: ParquetDataPageHeader{
+							numValues: rgRows as I32
+							encoding: PQ_ENC_PLAIN
+							defLevelEncoding: PQ_ENC_RLE
+							repLevelEncoding: PQ_ENC_RLE
+						}
+					}
+
+					var pw = ThriftWriter.New()
+					WritePageHeader(var pw, pageHdr)
+					let pageHdrBytes = pw.Bytes()
+					AppendBytes(out, pageHdrBytes)
+					AppendBytes(out, compressedBody)
+
+					let totalUncomp = pageHdrBytes.Len() + uncompressedBody.Len()
+					let totalComp = pageHdrBytes.Len() + compressedBody.Len()
+					rgByteSize += totalUncomp
+
+					let encs: List[I32] = [PQ_ENC_PLAIN, PQ_ENC_RLE]
+					let pathList: List[String] = [col.name]
+					let cm = ParquetColumnMetaData{
+						physType: ParquetPhysTypeForDType(col.dtype)
+						encodings: encs
+						pathInSchema: pathList
+						codec: opts.compression.ToThriftCode()
+						numValues: rgRows
+						totalUncompressedSize: totalUncomp
+						totalCompressedSize: totalComp
+						dataPageOffset: dataPageOffset
+						hasStatistics: opts.writeStatistics
+						statistics: colStats
+					}
+					chunks.Push(ParquetColumnChunk{ fileOffset: dataPageOffset; hasMetaData: true; metaData: cm })
+				}
+			}
+		}
+
+		rowGroups.Push(ParquetRowGroup{ columns: chunks; totalByteSize: rgByteSize; numRows: rgRows })
+		rowStart += rgRows
+	}
+
+	// Write footer metadata + 4-byte footerLen + trailing PAR1
+	let fileMeta = ParquetFileMetaData{
+		version: 1 as I32
+		schema: schema
+		numRows: totalRows
+		rowGroups: rowGroups
+		createdBy: "lin-dataframe 0.1.0"
+	}
+	var fw = ThriftWriter.New()
+	WriteFileMetaData(var fw, fileMeta)
+	let footerBytes = fw.Bytes()
+	for b in footerBytes {
+		out.Push(b)
+	}
+	AppendLeU32(out, footerBytes.Len() as U32)
+	AppendMagicPar1(out)
+	.Ok(out)
+}

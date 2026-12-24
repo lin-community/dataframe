@@ -1,0 +1,499 @@
+import core.bits
+
+/// Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
+pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
+	let out: List[U8] = []
+	if bitWidth <= 0 || values.Len() == 0 { return out }
+	let byteWidth = (bitWidth + 7) / 8
+	let n = values.Len()
+	var i: I64 = 0
+
+	for i < n {
+		// Check if we have an RLE run of at least 8 identical values
+		let first = values[i]
+		var runLen: I64 = 1
+		for i + runLen < n && values[i + runLen] == first {
+			runLen += 1
+		}
+		if runLen >= 8 || i + runLen == n && runLen >= 2 {
+			let header = runLen as U32 << 1u32
+			AppendVarint32(out, header)
+			var bi: I64 = 0
+			for bi < byteWidth {
+				out.Push((first >> (bi * 8) as U32 & 0xFFu32) as U8)
+				bi += 1
+			}
+			i += runLen
+		} else {
+			// Bit-pack groups of 8 values until we hit a long RLE run or end
+			let packStart = i
+			var packCount: I64 = 0
+			for i + packCount < n {
+				// Stop before a run of >= 8 identical values if we already have at least one full group
+				if packCount > 0 && packCount % 8 == 0 {
+					let cur = values[i + packCount]
+					var ahead: I64 = 1
+					for i + packCount + ahead < n && ahead < 8 && values[i + packCount + ahead] == cur {
+						ahead += 1
+					}
+					if ahead >= 8 { break }
+				}
+				packCount += 1
+				if packCount >= 504 { break }
+			}
+			let numGroups = (packCount + 7) / 8
+			let header = numGroups as U32 << 1u32 | 1u32
+			AppendVarint32(out, header)
+
+			var g: I64 = 0
+			for g < numGroups {
+				var bitBuf: U64 = 0u64
+				var bitsInBuf: I64 = 0
+				var k: I64 = 0
+				for k < 8 {
+					let idx = packStart + g * 8 + k
+					let val = if idx < packStart + packCount { values[idx] as U64 } else { 0u64 }
+					let mask = if bitWidth >= 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
+					bitBuf = bitBuf | (val & mask) << bitsInBuf as U64
+					bitsInBuf += bitWidth
+					for bitsInBuf >= 8 {
+						out.Push((bitBuf & 0xFFu64) as U8)
+						bitBuf = bitBuf >> 8u64
+						bitsInBuf -= 8
+					}
+					k += 1
+				}
+				if bitsInBuf > 0 {
+					out.Push((bitBuf & 0xFFu64) as U8)
+				}
+				g += 1
+			}
+			i += packCount
+		}
+	}
+	out
+}
+
+/// Decodes `count` integers from Parquet's RLE/Bit-Packing Hybrid byte stream.
+pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> List[U32] ! DataFrameError {
+	DecodeRleHybridRange(data, 0, data.Len(), bitWidth, count)
+}
+
+fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, count: I64) -> List[U32] ! DataFrameError {
+	let out: List[U32] = []
+	if count < 0 || bitWidth < 0 || bitWidth > 32 {
+		return .Err(DataFrameError.ParquetError("invalid RLE hybrid parameters"))
+	}
+	if count == 0 { return .Ok(out) }
+	if bitWidth == 0 {
+		var i: I64 = 0
+		for i < count {
+			out.Push(0u32)
+			i += 1
+		}
+		return .Ok(out)
+	}
+
+	let byteWidth = (bitWidth + 7) / 8
+	let mask = if bitWidth == 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
+	var pos = start
+
+	for out.Len() < count {
+		if pos >= end {
+			return .Err(DataFrameError.ParquetError("truncated RLE hybrid stream"))
+		}
+		let hdrPair = try ReadVarint32At(data, pos, end, .ParquetError, "invalid RLE hybrid header varint")
+		let header = hdrPair.0
+		pos = hdrPair.1
+
+		if header & 1u32 == 0u32 {
+			// RLE run
+			let runLen = (header >> 1u32) as I64
+			if pos + byteWidth > end {
+				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
+			}
+			var val: U32 = 0u32
+			var bi: I64 = 0
+			for bi < byteWidth {
+				val = val | data[pos + bi] as U32 << (bi * 8) as U32
+				bi += 1
+			}
+			pos += byteWidth
+			var k: I64 = 0
+			for k < runLen && out.Len() < count {
+				out.Push(val)
+				k += 1
+			}
+		} else {
+			// Bit-packed run
+			let numGroups = (header >> 1u32) as I64
+			let totalBytes = numGroups * bitWidth
+			if pos + totalBytes > end {
+				return .Err(DataFrameError.ParquetError("truncated bit-packed run"))
+			}
+			let totalVals = numGroups * 8
+			var bitBuf: U64 = 0u64
+			var bitsInBuf: I64 = 0
+			let endPos = pos + totalBytes
+			var vIdx: I64 = 0
+			for vIdx < totalVals {
+				for bitsInBuf < bitWidth && pos < endPos {
+					bitBuf = bitBuf | data[pos] as U64 << bitsInBuf as U64
+					bitsInBuf += 8
+					pos += 1
+				}
+				let v = (bitBuf & mask) as U32
+				bitBuf = bitBuf >> bitWidth as U64
+				bitsInBuf -= bitWidth
+				if out.Len() < count {
+					out.Push(v)
+				}
+				vIdx += 1
+			}
+			pos = endPos
+		}
+	}
+	.Ok(out)
+}
+
+fun DecodeRleHybridBoolRangeInto(dest: List[Bool], data: List[U8], start: I64, end: I64, count: I64) -> Unit ! DataFrameError {
+	if count < 0 {
+		return .Err(DataFrameError.ParquetError("invalid RLE hybrid count"))
+	}
+	if count == 0 { return .Ok(.()) }
+	var decoded: I64 = 0
+	var pos = start
+	for decoded < count {
+		if pos >= end {
+			return .Err(DataFrameError.ParquetError("truncated RLE hybrid stream"))
+		}
+		let hdrPair = try ReadVarint32At(data, pos, end, .ParquetError, "invalid RLE hybrid header varint")
+		let header = hdrPair.0
+		pos = hdrPair.1
+
+		if header & 1u32 == 0u32 {
+			let runLen = (header >> 1u32) as I64
+			if pos + 1 > end {
+				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
+			}
+			let isValid = data[pos] != 0u8
+			pos += 1
+			var k: I64 = 0
+			for k < runLen && decoded < count {
+				dest.Push(isValid)
+				decoded += 1
+				k += 1
+			}
+		} else {
+			let numGroups = (header >> 1u32) as I64
+			if pos + numGroups > end {
+				return .Err(DataFrameError.ParquetError("truncated bit-packed run"))
+			}
+			var g: I64 = 0
+			for g < numGroups {
+				let byteVal = data[pos + g]
+				var bit: U8 = 0u8
+				for bit < 8u8 && decoded < count {
+					dest.Push(byteVal >> bit & 1u8 != 0u8)
+					decoded += 1
+					bit += 1u8
+				}
+				g += 1
+			}
+			pos += numGroups
+		}
+	}
+	.Ok(.())
+}
+
+// --- Parquet Thrift Metadata Serialization ---
+
+fun WriteSchemaElement(var w: ThriftWriter, elem: ParquetSchemaElement) {
+	w.BeginStruct()
+	if elem.hasType {
+		w.WriteI32Field(PQ_FID_SCHEMA_TYPE, elem.physType)
+	}
+	if elem.typeLength > 0 as I32 {
+		w.WriteI32Field(PQ_FID_SCHEMA_TYPE_LENGTH, elem.typeLength)
+	}
+	if elem.hasRepetition {
+		w.WriteI32Field(PQ_FID_SCHEMA_REPETITION, elem.repetitionType)
+	}
+	w.WriteStringField(PQ_FID_SCHEMA_NAME, elem.name)
+	if elem.hasNumChildren {
+		w.WriteI32Field(PQ_FID_SCHEMA_NUM_CHILDREN, elem.numChildren)
+	}
+	if elem.hasConvertedType {
+		w.WriteI32Field(PQ_FID_SCHEMA_CONVERTED_TYPE, elem.convertedType)
+	}
+	if elem.isLogicalString {
+		// Field 10: LogicalType union -> Field 1: StringType (empty struct)
+		w.WriteStructField(PQ_FID_SCHEMA_LOGICAL_TYPE)
+		w.WriteStructField(PQ_FID_LOGICAL_STRING)
+		w.EndStruct()
+		w.EndStruct()
+	}
+	w.EndStruct()
+}
+
+fun WritePageHeader(var w: ThriftWriter, hdr: ParquetPageHeader) {
+	w.BeginStruct()
+	w.WriteI32Field(PQ_FID_PH_TYPE, hdr.pageType)
+	w.WriteI32Field(PQ_FID_PH_UNCOMP_SIZE, hdr.uncompressedPageSize)
+	w.WriteI32Field(PQ_FID_PH_COMP_SIZE, hdr.compressedPageSize)
+	if hdr.hasDataPageHeader {
+		w.WriteStructField(PQ_FID_PH_DATA_HEADER)
+		w.WriteI32Field(PQ_FID_DPH_NUM_VALUES, hdr.dataPageHeader.numValues)
+		w.WriteI32Field(PQ_FID_DPH_ENCODING, hdr.dataPageHeader.encoding)
+		w.WriteI32Field(PQ_FID_DPH_DEF_ENCODING, hdr.dataPageHeader.defLevelEncoding)
+		w.WriteI32Field(PQ_FID_DPH_REP_ENCODING, hdr.dataPageHeader.repLevelEncoding)
+		w.EndStruct()
+	}
+	if hdr.hasDictionaryPageHeader {
+		w.WriteFieldHeader(PQ_FID_PH_DICT_HEADER, THRIFT_STRUCT)
+		WriteDictionaryPageHeader(var w, hdr.dictionaryPageHeader)
+	}
+	if hdr.hasDataPageHeaderV2 {
+		w.WriteFieldHeader(PQ_FID_PH_DATA_HEADER_V2, THRIFT_STRUCT)
+		WriteDataPageHeaderV2(var w, hdr.dataPageHeaderV2)
+	}
+	w.EndStruct()
+}
+
+fun WriteColumnMetaData(var w: ThriftWriter, cm: ParquetColumnMetaData) {
+	w.BeginStruct()
+	w.WriteI32Field(PQ_FID_CM_TYPE, cm.physType)
+	w.WriteListField(PQ_FID_CM_ENCODINGS, THRIFT_I32, cm.encodings.Len())
+	for enc in cm.encodings {
+		w.WriteI32(enc)
+	}
+	w.WriteListField(PQ_FID_CM_PATH, THRIFT_BINARY, cm.pathInSchema.Len())
+	for p in cm.pathInSchema {
+		w.WriteString(p)
+	}
+	w.WriteI32Field(PQ_FID_CM_CODEC, cm.codec)
+	w.WriteI64Field(PQ_FID_CM_NUM_VALUES, cm.numValues)
+	w.WriteI64Field(PQ_FID_CM_UNCOMP_SIZE, cm.totalUncompressedSize)
+	w.WriteI64Field(PQ_FID_CM_COMP_SIZE, cm.totalCompressedSize)
+	w.WriteI64Field(PQ_FID_CM_DATA_PAGE_OFFSET, cm.dataPageOffset)
+	if cm.hasDictionaryPageOffset {
+		w.WriteI64Field(PQ_FID_CM_DICT_PAGE_OFFSET, cm.dictionaryPageOffset)
+	}
+	if cm.hasStatistics {
+		w.WriteFieldHeader(PQ_FID_CM_STATISTICS, THRIFT_STRUCT)
+		WriteParquetStatistics(var w, cm.statistics)
+	}
+	w.EndStruct()
+}
+
+fun WriteColumnChunk(var w: ThriftWriter, cc: ParquetColumnChunk) {
+	w.BeginStruct()
+	w.WriteI64Field(PQ_FID_CC_FILE_OFFSET, cc.fileOffset)
+	if cc.hasMetaData {
+		w.WriteFieldHeader(PQ_FID_CC_META_DATA, THRIFT_STRUCT)
+		WriteColumnMetaData(var w, cc.metaData)
+	}
+	w.EndStruct()
+}
+
+fun WriteRowGroup(var w: ThriftWriter, rg: ParquetRowGroup) {
+	w.BeginStruct()
+	w.WriteListField(PQ_FID_RG_COLUMNS, THRIFT_STRUCT, rg.columns.Len())
+	for cc in rg.columns {
+		WriteColumnChunk(var w, cc)
+	}
+	w.WriteI64Field(PQ_FID_RG_TOTAL_BYTE_SIZE, rg.totalByteSize)
+	w.WriteI64Field(PQ_FID_RG_NUM_ROWS, rg.numRows)
+	w.EndStruct()
+}
+
+fun WriteFileMetaData(var w: ThriftWriter, meta: ParquetFileMetaData) {
+	w.BeginStruct()
+	w.WriteI32Field(PQ_FID_FM_VERSION, meta.version)
+	w.WriteListField(PQ_FID_FM_SCHEMA, THRIFT_STRUCT, meta.schema.Len())
+	for se in meta.schema {
+		WriteSchemaElement(var w, se)
+	}
+	w.WriteI64Field(PQ_FID_FM_NUM_ROWS, meta.numRows)
+	w.WriteListField(PQ_FID_FM_ROW_GROUPS, THRIFT_STRUCT, meta.rowGroups.Len())
+	for rg in meta.rowGroups {
+		WriteRowGroup(var w, rg)
+	}
+	if meta.createdBy.Len() > 0 {
+		w.WriteStringField(PQ_FID_FM_CREATED_BY, meta.createdBy)
+	}
+	w.EndStruct()
+}
+
+// --- Parquet Thrift Metadata Deserialization (Field-ID Match Dispatch) ---
+
+fun ReadSchemaElement(var r: ThriftReader) -> ParquetSchemaElement ! DataFrameError {
+	var elem = ParquetSchemaElement{
+		name: ""
+		hasType: false
+		physType: 0 as I32
+		typeLength: 0 as I32
+		hasRepetition: false
+		repetitionType: 0 as I32
+		hasNumChildren: false
+		numChildren: 0 as I32
+		hasConvertedType: false
+		convertedType: 0 as I32
+		isLogicalString: false
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // SchemaElement.type
+				elem.physType = try r.ReadI32()
+				elem.hasType = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I32 { // SchemaElement.type_length
+				elem.typeLength = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I32 { // SchemaElement.repetition_type
+				elem.repetitionType = try r.ReadI32()
+				elem.hasRepetition = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_BINARY { // SchemaElement.name
+				elem.name = try r.ReadString()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_I32 { // SchemaElement.num_children
+				elem.numChildren = try r.ReadI32()
+				elem.hasNumChildren = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_I32 { // SchemaElement.converted_type
+				elem.convertedType = try r.ReadI32()
+				elem.hasConvertedType = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			10 => if fh.fieldType == THRIFT_STRUCT { // SchemaElement.logicalType
+				r.BeginStruct()
+				for {
+					let lfh = try r.ReadFieldHeader()
+					if lfh.stop { break }
+					if lfh.fieldId == PQ_FID_LOGICAL_STRING && lfh.fieldType == THRIFT_STRUCT {
+						elem.isLogicalString = true
+					}
+					try r.Skip(lfh.fieldType)
+				}
+				r.EndStruct()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(elem)
+}
+
+fun ReadDataPageHeader(var r: ThriftReader) -> ParquetDataPageHeader ! DataFrameError {
+	var hdr = ParquetDataPageHeader{
+		numValues: 0 as I32
+		encoding: 0 as I32
+		defLevelEncoding: 0 as I32
+		repLevelEncoding: 0 as I32
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // DataPageHeader.num_values
+				hdr.numValues = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I32 { // DataPageHeader.encoding
+				hdr.encoding = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I32 { // DataPageHeader.definition_level_encoding
+				hdr.defLevelEncoding = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_I32 { // DataPageHeader.repetition_level_encoding
+				hdr.repLevelEncoding = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}
+
+fun ReadPageHeader(var r: ThriftReader) -> ParquetPageHeader ! DataFrameError {
+	var hdr = ParquetPageHeader{
+		pageType: 0 as I32
+		uncompressedPageSize: 0 as I32
+		compressedPageSize: 0 as I32
+		hasDataPageHeader: false
+		dataPageHeader: ParquetDataPageHeader{
+			numValues: 0 as I32
+			encoding: 0 as I32
+			defLevelEncoding: 0 as I32
+			repLevelEncoding: 0 as I32
+		}
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop { break }
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // PageHeader.type
+				hdr.pageType = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I32 { // PageHeader.uncompressed_page_size
+				hdr.uncompressedPageSize = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I32 { // PageHeader.compressed_page_size
+				hdr.compressedPageSize = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_STRUCT { // PageHeader.data_page_header
+				hdr.dataPageHeader = try ReadDataPageHeader(var r)
+				hdr.hasDataPageHeader = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			7 => if fh.fieldType == THRIFT_STRUCT { // PageHeader.dictionary_page_header
+				hdr.dictionaryPageHeader = try ReadDictionaryPageHeader(var r)
+				hdr.hasDictionaryPageHeader = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			8 => if fh.fieldType == THRIFT_STRUCT { // PageHeader.data_page_header_v2
+				hdr.dataPageHeaderV2 = try ReadDataPageHeaderV2(var r)
+				hdr.hasDataPageHeaderV2 = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(hdr)
+}

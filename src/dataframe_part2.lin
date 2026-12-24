@@ -1,0 +1,432 @@
+def DataFrame {
+	/// Creates an empty `DataFrame` with 0 columns and 0 rows.
+	pub fun Empty() -> DataFrame {
+		DataFrame{ columns: []; colIndex: [:]; numRows: 0 }
+	}
+
+	/// Creates a `DataFrame` from a list of named `Series`, validating unique names and equal row counts.
+
+	pub fun New(columns: List[Series]) -> DataFrame ! DataFrameError {
+		if columns.Len() == 0 { return .Ok(DataFrame.Empty()) }
+		let expectedRows = columns[0].Len()
+		let colIndex: Map[String, I64] = [:]
+		let copy = List[Series].WithCapacity(columns.Len())
+		var i: I64 = 0
+		for i < columns.Len() {
+			let col = columns[i]
+			if col.name.Len() == 0 {
+				return .Err(DataFrameError.InvalidArgument("column name must not be empty"))
+			}
+			if colIndex.Has(col.name) {
+				return .Err(DataFrameError.DuplicateColumn(col.name))
+			}
+			if col.Len() != expectedRows {
+				return .Err(DataFrameError.LengthMismatch("column \"" + col.name + "\" length does not match DataFrame row count"))
+			}
+			colIndex.Set(col.name, i)
+			copy.Push(col)
+			i += 1
+		}
+		.Ok(DataFrame{ columns: copy; colIndex: colIndex; numRows: expectedRows })
+	}
+
+	/// Returns the number of rows.
+
+	pub fun NumRows(self) -> I64 {
+		self.numRows
+	}
+
+	/// Returns the number of columns.
+
+	pub fun NumCols(self) -> I64 {
+		self.columns.Len()
+	}
+
+	/// Returns the list of column names in schema order.
+
+	pub fun ColumnNames(self) -> List[String] {
+		let out = List[String].WithCapacity(self.columns.Len())
+		for col in self.columns {
+			out.Push(col.name)
+		}
+		out
+	}
+
+	/// Returns `true` if a column with `name` exists (O(1) cached lookup).
+
+	pub fun HasColumn(self, name: String) -> Bool {
+		self.colIndex.Has(name)
+	}
+
+	/// Returns the `Series` named `name` (O(1) cached lookup).
+
+	pub fun Column(self, name: String) -> Series ! DataFrameError {
+		match self.colIndex.Get(name) {
+			.Some(idx) => .Ok(self.columns[idx])
+			.None => .Err(DataFrameError.ColumnNotFound(name))
+		}
+	}
+
+	/// Returns the `Series` at positional index `idx`.
+
+	pub fun ColumnAt(self, idx: I64) -> Series ! DataFrameError {
+		if idx < 0 || idx >= self.columns.Len() {
+			return .Err(DataFrameError.IndexOutOfBounds("column index out of bounds"))
+		}
+		.Ok(self.columns[idx])
+	}
+
+	/// Returns all `Series` in column order.
+
+	pub fun Columns(self) -> List[Series] {
+		let out = List[Series].WithCapacity(self.columns.Len())
+		for c in self.columns {
+			out.Push(c)
+		}
+		out
+	}
+
+	/// Returns row `idx` as a `Map[String, Scalar]`.
+
+	pub fun Row(self, idx: I64) -> Map[String, Scalar] ! DataFrameError {
+		if idx < 0 || idx >= self.numRows {
+			return .Err(DataFrameError.IndexOutOfBounds("row index out of bounds"))
+		}
+		let row: Map[String, Scalar] = [:]
+		for col in self.columns {
+			let cell = try col.Get(idx)
+			row.Set(col.name, cell)
+		}
+		.Ok(row)
+	}
+
+	/// Selects a subset of columns in the requested order.
+
+	pub fun Select(self, names: List[String]) -> DataFrame ! DataFrameError {
+		let selected = List[Series].WithCapacity(names.Len())
+		for name in names {
+			let col = try self.Column(name)
+			selected.Push(col)
+		}
+		DataFrame.New(selected)
+	}
+
+	/// Returns a new `DataFrame` with all listed column names removed.
+
+	pub fun Drop(self, names: List[String]) -> DataFrame ! DataFrameError {
+		let dropSet: Map[String, Bool] = [:]
+		for name in names {
+			if !self.HasColumn(name) { return .Err(DataFrameError.ColumnNotFound(name)) }
+			dropSet.Set(name, true)
+		}
+		let kept = List[Series].WithCapacity(self.columns.Len())
+		for col in self.columns {
+			if !dropSet.Has(col.name) {
+				kept.Push(col)
+			}
+		}
+		DataFrame.New(kept)
+	}
+
+	/// Renames column `oldName` to `newName`.
+
+	pub fun Rename(self, oldName: String, newName: String) -> DataFrame ! DataFrameError {
+		if newName.Len() == 0 {
+			return .Err(DataFrameError.InvalidArgument("new column name must not be empty"))
+		}
+		if !self.HasColumn(oldName) {
+			return .Err(DataFrameError.ColumnNotFound(oldName))
+		}
+		if oldName != newName && self.HasColumn(newName) {
+			return .Err(DataFrameError.DuplicateColumn(newName))
+		}
+		let next = List[Series].WithCapacity(self.columns.Len())
+		for col in self.columns {
+			if col.name == oldName {
+				next.Push(col.Rename(newName))
+			} else {
+				next.Push(col)
+			}
+		}
+		DataFrame.New(next)
+	}
+
+	/// Adds a new column or replaces an existing column with the same name.
+
+	pub fun WithColumn(self, series: Series) -> DataFrame ! DataFrameError {
+		if series.name.Len() == 0 {
+			return .Err(DataFrameError.InvalidArgument("column name must not be empty"))
+		}
+		if self.columns.Len() > 0 && series.Len() != self.numRows {
+			return .Err(DataFrameError.LengthMismatch("new column length does not match DataFrame row count"))
+		}
+		let next = List[Series].WithCapacity(self.columns.Len() + 1)
+		var replaced = false
+		for col in self.columns {
+			if col.name == series.name {
+				next.Push(series)
+				replaced = true
+			} else {
+				next.Push(col)
+			}
+		}
+		if !replaced {
+			next.Push(series)
+		}
+		DataFrame.New(next)
+	}
+
+	/// Returns the first `n` rows.
+
+	pub fun Head(self, n: I64) -> DataFrame {
+		self.Slice(0, n)
+	}
+
+	/// Returns the last `n` rows.
+
+	pub fun Tail(self, n: I64) -> DataFrame {
+		if n <= 0 { return self.Slice(self.numRows, 0) }
+		let start = if n >= self.numRows { 0 } else { self.numRows - n }
+		self.Slice(start, self.numRows - start)
+	}
+
+	/// Returns rows `[offset, offset + length)`.
+
+	pub fun Slice(self, offset: I64, length: I64) -> DataFrame {
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
+		var rows: I64 = 0
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			let s = self.columns[i].Slice(offset, length)
+			if i == 0 {
+				rows = s.Len()
+			}
+			next.Push(s)
+			i += 1
+		}
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: rows }
+	}
+
+	/// Gathers rows by index list.
+
+	pub fun Take(self, indices: List[I64]) -> DataFrame {
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
+		for col in self.columns {
+			next.Push(col.Take(indices))
+		}
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: indices.Len() }
+	}
+
+	// Internal direct mask gather: copies only kept rows per column, avoiding an index-list
+	// intermediate and a second row-index indirection pass. Caller validates mask length.
+	fun FilterMaskUnchecked(self, mask: List[Bool]) -> DataFrame {
+		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
+		var kept: I64 = 0
+		var m: I64 = 0
+		for m < mask.Len() {
+			if mask[m] {
+				kept += 1
+			}
+			m += 1
+		}
+		var rows: I64 = 0
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			let s = self.columns[i].FilterMask(mask, kept)
+			if i == 0 {
+				rows = s.Len()
+			}
+			next.Push(s)
+			i += 1
+		}
+		DataFrame{ columns: next; colIndex: self.colIndex; numRows: rows }
+	}
+
+	/// Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
+
+	pub fun Filter(self, pred: (DataFrame, I64) -> Bool) -> DataFrame {
+		let mask = List[Bool].WithCapacity(self.numRows)
+		var r: I64 = 0
+		for r < self.numRows {
+			mask.Push(pred(self, r))
+			r += 1
+		}
+		self.FilterMaskUnchecked(mask)
+	}
+
+	/// Filters rows using an explicit boolean mask of length `NumRows()`.
+
+	pub fun FilterByMask(self, mask: List[Bool]) -> DataFrame ! DataFrameError {
+		if mask.Len() != self.numRows {
+			return .Err(DataFrameError.LengthMismatch("filter mask length does not match DataFrame row count"))
+		}
+		.Ok(self.FilterMaskUnchecked(mask))
+	}
+
+	/// Stably sorts rows by `colName` (`ascending = true` or `false`), placing nulls strictly last.
+
+	pub fun SortBy(self, colName: String, ascending: Bool) -> DataFrame ! DataFrameError {
+		let col = try self.Column(colName)
+		let indices: List[I64] = []
+		var i: I64 = 0
+		for i < self.numRows {
+			indices.Push(i)
+			i += 1
+		}
+		let sorted = MergeSortIndices(col, indices, ascending)
+		.Ok(self.Take(sorted))
+	}
+
+	/// Groups rows by one or more key columns for subsequent aggregation via `Agg`.
+
+	pub fun GroupBy(self, keys: List[String]) -> GroupBy ! DataFrameError {
+		if keys.Len() == 0 {
+			return .Err(DataFrameError.InvalidArgument("GroupBy requires at least one key column"))
+		}
+		let seen: Map[String, Bool] = [:]
+		let copy = List[String].WithCapacity(keys.Len())
+		for k in keys {
+			if !self.HasColumn(k) { return .Err(DataFrameError.ColumnNotFound(k)) }
+			if seen.Has(k) { return .Err(DataFrameError.DuplicateColumn(k)) }
+			seen.Set(k, true)
+			copy.Push(k)
+		}
+		.Ok(GroupBy{ df: self; keyCols: copy })
+	}
+
+	/// Performs an inner equi-join with `right` on shared column `onCol`.
+
+	pub fun InnerJoin(self, right: DataFrame, onCol: String) -> DataFrame ! DataFrameError {
+		self.InnerJoinOn(right, onCol, onCol)
+	}
+
+	/// Performs an inner equi-join matching `self[leftKey]` with `right[rightKey]`.
+	/// Null keys do not match.
+
+	pub fun InnerJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
+		let lCol = try self.Column(leftKey)
+		let rCol = try right.Column(rightKey)
+		if !SameDataType(lCol.dtype, rCol.dtype) {
+			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
+		}
+
+		// Build hash map from right key -> list of right row indices
+		let rIndex: Map[String, List[I64]] = [:]
+		var rr: I64 = 0
+		for rr < right.numRows {
+			if !rCol.IsNull(rr) {
+				let k = rCol.KeyString(rr)
+				match rIndex.Get(k) {
+					.Some(bucket) => {
+						bucket.Push(rr)
+					}
+					.None => {
+						let bucket: List[I64] = [rr]
+						rIndex.Set(k, bucket)
+					}
+				}
+			}
+			rr += 1
+		}
+
+		let leftRows: List[I64] = []
+		let rightRows: List[I64] = []
+		var lr: I64 = 0
+		for lr < self.numRows {
+			if !lCol.IsNull(lr) {
+				let k = lCol.KeyString(lr)
+				if let .Some(matches) = rIndex.Get(k) {
+					for mr in matches {
+						leftRows.Push(lr)
+						rightRows.Push(mr)
+					}
+				}
+			}
+			lr += 1
+		}
+
+		BuildJoinedFrame(self, right, rightKey, leftRows, rightRows)
+	}
+
+	/// Performs a left outer equi-join with `right` on shared column `onCol`.
+
+	pub fun LeftJoin(self, right: DataFrame, onCol: String) -> DataFrame ! DataFrameError {
+		self.LeftJoinOn(right, onCol, onCol)
+	}
+
+	/// Performs a left outer equi-join matching `self[leftKey]` with `right[rightKey]`.
+	/// Unmatched left rows (including null keys) receive null values in all right columns.
+
+	pub fun LeftJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
+		let lCol = try self.Column(leftKey)
+		let rCol = try right.Column(rightKey)
+		if !SameDataType(lCol.dtype, rCol.dtype) {
+			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
+		}
+
+		let rIndex: Map[String, List[I64]] = [:]
+		var rr: I64 = 0
+		for rr < right.numRows {
+			if !rCol.IsNull(rr) {
+				let k = rCol.KeyString(rr)
+				match rIndex.Get(k) {
+					.Some(bucket) => {
+						bucket.Push(rr)
+					}
+					.None => {
+						let bucket: List[I64] = [rr]
+						rIndex.Set(k, bucket)
+					}
+				}
+			}
+			rr += 1
+		}
+
+		let leftRows: List[I64] = []
+		let rightRows: List[I64] = []
+		var lr: I64 = 0
+		for lr < self.numRows {
+			if !lCol.IsNull(lr) {
+				let k = lCol.KeyString(lr)
+				match rIndex.Get(k) {
+					.Some(matches) => {
+						for mr in matches {
+							leftRows.Push(lr)
+							rightRows.Push(mr)
+						}
+					}
+					.None => {
+						leftRows.Push(lr)
+						rightRows.Push(-1)
+					}
+				}
+			} else {
+				leftRows.Push(lr)
+				rightRows.Push(-1)
+			}
+			lr += 1
+		}
+
+		BuildJoinedFrame(self, right, rightKey, leftRows, rightRows)
+	}
+
+	/// Computes summary statistics (`count`, `nulls`, `mean`, `std`, `min`, `max`) for all numeric columns.
+
+	pub fun Describe(self) -> DataFrame {
+		let statCol = Series.FromUtf8("stat", ["count", "nulls", "mean", "std", "min", "max"])
+		let cols: List[Series] = [statCol]
+		for col in self.columns {
+			let isNum = match col.dtype {
+				.Int64 => true
+				.Float64 => true
+				_ => false
+			}
+			if isNum {
+				cols.Push(Series.FromOptFloat64(col.name, col.DescribeNumericValues()))
+			}
+		}
+		DataFrame{ columns: cols; colIndex: BuildColIndex(cols); numRows: 6 }
+	}
+
+	/// Formats this `DataFrame` as an aligned ASCII box table including column names and data types.
+}

@@ -1,0 +1,292 @@
+def DataFrame {
+	pub fun ToTableString(self) -> String {
+		if self.columns.Len() == 0 { return "+---+\n|   |\n+---+" }
+		let ncols = self.columns.Len()
+		let widths: List[I64] = []
+		let dtypeNames: List[String] = []
+		let formattedCols: List[List[String]] = []
+		var c: I64 = 0
+		for c < ncols {
+			let col = self.columns[c]
+			let dtStr = col.dtype.ToString()
+			dtypeNames.Push(dtStr)
+			var w = col.name.Len()
+			if dtStr.Len() > w {
+				w = dtStr.Len()
+			}
+			// Format every cell once and reuse the strings for both width sizing and rendering.
+			let cells: List[String] = []
+			var r: I64 = 0
+			for r < self.numRows {
+				let s = col.FormatValue(r)
+				cells.Push(s)
+				if s.Len() > w {
+					w = s.Len()
+				}
+				r += 1
+			}
+			formattedCols.Push(cells)
+			widths.Push(w)
+			c += 1
+		}
+
+		let border = BuildTableBorder(widths)
+		let sb = StringBuilder.New()
+		sb.Append(border)
+		sb.Append("\n")
+
+		// Header names
+		sb.Append("|")
+		c = 0
+		for c < ncols {
+			sb.Append(" ")
+			AppendPaddedLeft(sb, self.columns[c].name, widths[c])
+			sb.Append(" |")
+			c += 1
+		}
+		sb.Append("\n")
+
+		// Dtype subheader
+		sb.Append("|")
+		c = 0
+		for c < ncols {
+			sb.Append(" ")
+			AppendPaddedLeft(sb, dtypeNames[c], widths[c])
+			sb.Append(" |")
+			c += 1
+		}
+		sb.Append("\n")
+		sb.Append(border)
+		sb.Append("\n")
+
+		// Rows
+		var r: I64 = 0
+		for r < self.numRows {
+			sb.Append("|")
+			c = 0
+			for c < ncols {
+				let col = self.columns[c]
+				let val = formattedCols[c][r]
+				let rightAlign = match col.dtype {
+					.Int64 => true
+					.Float64 => true
+					_ => false
+				}
+				sb.Append(" ")
+				if rightAlign {
+					AppendPaddedRight(sb, val, widths[c])
+				} else {
+					AppendPaddedLeft(sb, val, widths[c])
+				}
+				sb.Append(" |")
+				c += 1
+			}
+			sb.Append("\n")
+			r += 1
+		}
+		sb.Append(border)
+		sb.Build()
+	}
+
+	/// Serializes this `DataFrame` to RFC 4180 CSV using default options.
+
+	pub fun ToCsv(self) -> String {
+		self.ToCsvWith(CsvOptions.Default())
+	}
+
+	/// Serializes this `DataFrame` to CSV according to `opts`.
+
+	pub fun ToCsvWith(self, opts: CsvOptions) -> String {
+		let sb = StringBuilder.New()
+		let delim = opts.delimiter
+		if opts.hasHeader {
+			var c: I64 = 0
+			for c < self.columns.Len() {
+				if c > 0 {
+					sb.AppendByte(delim)
+				}
+				AppendCsvField(sb, self.columns[c].name, delim)
+				c += 1
+			}
+			sb.Append("\n")
+		}
+		// Direct typed access via raw views avoids duplicate bounds/null checks and Binary clones.
+		let intDelimConflict = delim == b'-' || delim >= b'0' && delim <= b'9'
+		var r: I64 = 0
+		for r < self.numRows {
+			var c: I64 = 0
+			for c < self.columns.Len() {
+				if c > 0 {
+					sb.AppendByte(delim)
+				}
+				let col = self.columns[c]
+				if col.validity[r] {
+					match col.dtype {
+						.Int64 => {
+							let v = col.RawInt64View()[r]
+							if intDelimConflict {
+								let tmp = StringBuilder.New()
+								tmp.AppendI64(v)
+								AppendCsvField(sb, tmp.Build(), delim)
+							} else {
+								sb.AppendI64(v)
+							}
+						}
+						.Float64 => {
+							let v = col.RawFloat64View()[r]
+							if FloatDelimConflict(delim) {
+								AppendCsvField(sb, FormatF64Clean(v), delim)
+							} else if IsF64NaN(v) {
+								sb.Append("NaN")
+							} else if IsF64Inf(v) {
+								sb.Append(if v < 0.0 { "-Inf" } else { "Inf" })
+							} else {
+								sb.AppendF64(v)
+							}
+						}
+						.Bool => AppendCsvField(sb, if col.RawBoolView()[r] { "true" } else { "false" }, delim)
+						.Utf8 => AppendCsvField(sb, col.RawUtf8View()[r], delim)
+						.Binary => AppendCsvField(sb, Base64Encode(col.RawBinaryView()[r]), delim)
+					}
+				}
+				c += 1
+			}
+			sb.Append("\n")
+			r += 1
+		}
+		sb.Build()
+	}
+
+	/// Parses an RFC 4180 CSV string into a `DataFrame` with automatic type inference.
+
+	pub fun FromCsv(input: String) -> DataFrame ! DataFrameError {
+		DataFrame.FromCsvWith(input, CsvOptions.Default())
+	}
+
+	/// Parses a CSV string into a `DataFrame` according to `opts`.
+
+	pub fun FromCsvWith(input: String, opts: CsvOptions) -> DataFrame ! DataFrameError {
+		let rows = try ParseCsvRows(input, opts.delimiter)
+		if rows.Len() == 0 { return .Ok(DataFrame.Empty()) }
+		let headers: List[String] = []
+		var dataStart: I64 = 0
+		if opts.hasHeader {
+			for h in rows[0] {
+				headers.Push(h)
+			}
+			dataStart = 1
+		} else {
+			var c: I64 = 0
+			for c < rows[0].Len() {
+				let sb = StringBuilder.New()
+				sb.Append("col_")
+				sb.AppendI64(c)
+				headers.Push(sb.Build())
+				c += 1
+			}
+		}
+
+		let ncols = headers.Len()
+		let nrows = rows.Len() - dataStart
+		let seriesList: List[Series] = []
+
+		var c: I64 = 0
+		for c < ncols {
+			let rawCol: List[String] = []
+			var r: I64 = 0
+			for r < nrows {
+				let row = rows[dataStart + r]
+				if c < row.Len() {
+					rawCol.Push(row[c])
+				} else {
+					rawCol.Push("")
+				}
+				r += 1
+			}
+			let s = if opts.inferTypes { InferColumnSeries(headers[c], rawCol) } else { BuildUtf8ColumnFromCsv(headers[c], rawCol) }
+			seriesList.Push(s)
+			c += 1
+		}
+		DataFrame.New(seriesList)
+	}
+
+	/// Serializes this `DataFrame` as newline-delimited JSON (NDJSON), one JSON object per row.
+
+	pub fun ToJsonLines(self) -> String {
+		let sb = StringBuilder.New()
+		var r: I64 = 0
+		for r < self.numRows {
+			if r > 0 {
+				sb.Append("\n")
+			}
+			sb.Append("{")
+			var c: I64 = 0
+			for c < self.columns.Len() {
+				if c > 0 {
+					sb.Append(",")
+				}
+				let col = self.columns[c]
+				AppendJsonString(sb, col.name)
+				sb.Append(":")
+				if !col.validity[r] {
+					sb.Append("null")
+				} else {
+					match col.dtype {
+						.Int64 => sb.AppendI64(col.RawInt64View()[r])
+						.Float64 => {
+							let v = col.RawFloat64View()[r]
+							if IsF64NaN(v) || IsF64Inf(v) {
+								sb.Append("null")
+							} else {
+								sb.AppendF64(v)
+							}
+						}
+						.Bool => sb.Append(if col.RawBoolView()[r] { "true" } else { "false" })
+						.Utf8 => AppendJsonString(sb, col.RawUtf8View()[r])
+						.Binary => AppendJsonString(sb, Base64Encode(col.RawBinaryView()[r]))
+					}
+				}
+				c += 1
+			}
+			sb.Append("}")
+			r += 1
+		}
+		sb.Build()
+	}
+
+	/// Parses newline-delimited JSON (NDJSON) objects into a typed `DataFrame`.
+
+	pub fun FromJsonLines(input: String) -> DataFrame ! DataFrameError {
+		ParseJsonLinesToDataFrame(input)
+	}
+
+	/// Serializes this `DataFrame` into Apache Parquet format (Snappy-compressed by default).
+
+	pub fun ToParquet(self) -> List[U8] ! DataFrameError {
+		WriteParquet(self)
+	}
+
+	/// Serializes this `DataFrame` into Apache Parquet format with explicit options.
+
+	pub fun ToParquetWith(self, opts: ParquetWriteOptions) -> List[U8] ! DataFrameError {
+		WriteParquetWith(self, opts)
+	}
+
+	/// Decodes an Apache Parquet byte buffer into a `DataFrame`.
+
+	pub fun FromParquet(data: List[U8]) -> DataFrame ! DataFrameError {
+		ReadParquet(data)
+	}
+
+	/// Decodes an Apache Parquet byte buffer with explicit read options (projection, predicate pushdown, row-group memory limit).
+
+	pub fun FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> DataFrame ! DataFrameError {
+		ReadParquetWith(data, opts)
+	}
+
+	/// Decodes an Apache Parquet byte buffer with explicit options and returns RowGroup pruning statistics.
+
+	pub fun FromParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> ParquetReadResult ! DataFrameError {
+		ReadParquetWithStats(data, opts)
+	}
+}

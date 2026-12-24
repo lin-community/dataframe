@@ -1,0 +1,304 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Columnar `DataFrame` with filtering, sorting, grouping/aggregation, joins, summary statistics,
+- `pub enum AggKind { Count Sum Mean Min Max }` — Aggregation function kind for `GroupBy.Agg`.
+- `pub fun AggKind.ToString(self) -> String`
+- `pub struct AggSpec { pub column: String pub kind: AggKind pub alias: String }` — Specification for a single grouped aggregation output column.
+- `pub fun AggSpec.New(column: String, kind: AggKind, alias: String) -> AggSpec`
+- `pub fun AggSpec.Count(column: String, alias: String) -> AggSpec`
+- `pub fun AggSpec.Sum(column: String, alias: String) -> AggSpec`
+- `pub fun AggSpec.Mean(column: String, alias: String) -> AggSpec`
+- `pub fun AggSpec.Min(column: String, alias: String) -> AggSpec`
+- `pub fun AggSpec.Max(column: String, alias: String) -> AggSpec`
+- `pub struct CsvOptions { pub delimiter: U8 pub hasHeader: Bool pub inferTypes: Bool }` — Options for built-in CSV parsing and serialization.
+- `pub fun CsvOptions.Default() -> CsvOptions`
+- `pub struct DataFrame { /* private fields */ }` — Columnar two-dimensional table composed of equal-length named `Series`.
+- `pub struct GroupBy { /* private fields */ }` — Intermediate grouping view returned by `DataFrame.GroupBy`.
+- `pub fun DataFrame.Empty() -> DataFrame` — Creates an empty `DataFrame` with 0 columns and 0 rows.
+- `pub fun DataFrame.New(columns: List[Series]) -> Result[DataFrame,DataFrameError]` — Creates a `DataFrame` from a list of named `Series`, validating unique names and equal row counts.
+- `pub fun DataFrame.NumRows(self) -> I64` — Returns the number of rows.
+- `pub fun DataFrame.NumCols(self) -> I64` — Returns the number of columns.
+- `pub fun DataFrame.ColumnNames(self) -> List[String]` — Returns the list of column names in schema order.
+- `pub fun DataFrame.HasColumn(self, name: String) -> Bool` — Returns `true` if a column with `name` exists (O(1) cached lookup).
+- `pub fun DataFrame.Column(self, name: String) -> Result[Series,DataFrameError]` — Returns the `Series` named `name` (O(1) cached lookup).
+- `pub fun DataFrame.ColumnAt(self, idx: I64) -> Result[Series,DataFrameError]` — Returns the `Series` at positional index `idx`.
+- `pub fun DataFrame.Columns(self) -> List[Series]` — Returns all `Series` in column order.
+- `pub fun DataFrame.Row(self, idx: I64) -> Result[Map[String,Scalar],DataFrameError]` — Returns row `idx` as a `Map[String, Scalar]`.
+- `pub fun DataFrame.Select(self, names: List[String]) -> Result[DataFrame,DataFrameError]` — Selects a subset of columns in the requested order.
+- `pub fun DataFrame.Drop(self, names: List[String]) -> Result[DataFrame,DataFrameError]` — Returns a new `DataFrame` with all listed column names removed.
+- `pub fun DataFrame.Rename(self, oldName: String, newName: String) -> Result[DataFrame,DataFrameError]` — Renames column `oldName` to `newName`.
+- `pub fun DataFrame.WithColumn(self, series: Series) -> Result[DataFrame,DataFrameError]` — Adds a new column or replaces an existing column with the same name.
+- `pub fun DataFrame.Head(self, n: I64) -> DataFrame` — Returns the first `n` rows.
+- `pub fun DataFrame.Tail(self, n: I64) -> DataFrame` — Returns the last `n` rows.
+- `pub fun DataFrame.Slice(self, offset: I64, length: I64) -> DataFrame` — Returns rows `[offset, offset + length)`.
+- `pub fun DataFrame.Take(self, indices: List[I64]) -> DataFrame` — Gathers rows by index list.
+- `pub fun DataFrame.Filter(self, pred: Func(DataFrame,I64)->Bool) -> DataFrame` — Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
+- `pub fun DataFrame.FilterByMask(self, mask: List[Bool]) -> Result[DataFrame,DataFrameError]` — Filters rows using an explicit boolean mask of length `NumRows()`.
+- `pub fun DataFrame.SortBy(self, colName: String, ascending: Bool) -> Result[DataFrame,DataFrameError]` — Stably sorts rows by `colName` (`ascending = true` or `false`), placing nulls strictly last.
+- `pub fun DataFrame.GroupBy(self, keys: List[String]) -> Result[GroupBy,DataFrameError]` — Groups rows by one or more key columns for subsequent aggregation via `Agg`.
+- `pub fun DataFrame.InnerJoin(self, right: DataFrame, onCol: String) -> Result[DataFrame,DataFrameError]` — Performs an inner equi-join with `right` on shared column `onCol`.
+- `pub fun DataFrame.InnerJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> Result[DataFrame,DataFrameError]` — Performs an inner equi-join matching `self[leftKey]` with `right[rightKey]`.
+- `pub fun DataFrame.LeftJoin(self, right: DataFrame, onCol: String) -> Result[DataFrame,DataFrameError]` — Performs a left outer equi-join with `right` on shared column `onCol`.
+- `pub fun DataFrame.LeftJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> Result[DataFrame,DataFrameError]` — Performs a left outer equi-join matching `self[leftKey]` with `right[rightKey]`.
+- `pub fun DataFrame.Describe(self) -> DataFrame` — Computes summary statistics (`count`, `nulls`, `mean`, `std`, `min`, `max`) for all numeric columns.
+- `pub fun DataFrame.ToTableString(self) -> String`
+- `pub fun DataFrame.ToCsv(self) -> String` — Serializes this `DataFrame` to RFC 4180 CSV using default options.
+- `pub fun DataFrame.ToCsvWith(self, opts: CsvOptions) -> String` — Serializes this `DataFrame` to CSV according to `opts`.
+- `pub fun DataFrame.FromCsv(input: String) -> Result[DataFrame,DataFrameError]` — Parses an RFC 4180 CSV string into a `DataFrame` with automatic type inference.
+- `pub fun DataFrame.FromCsvWith(input: String, opts: CsvOptions) -> Result[DataFrame,DataFrameError]` — Parses a CSV string into a `DataFrame` according to `opts`.
+- `pub fun DataFrame.ToJsonLines(self) -> String` — Serializes this `DataFrame` as newline-delimited JSON (NDJSON), one JSON object per row.
+- `pub fun DataFrame.FromJsonLines(input: String) -> Result[DataFrame,DataFrameError]` — Parses newline-delimited JSON (NDJSON) objects into a typed `DataFrame`.
+- `pub fun DataFrame.ToParquet(self) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format (Snappy-compressed by default).
+- `pub fun DataFrame.ToParquetWith(self, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes this `DataFrame` into Apache Parquet format with explicit options.
+- `pub fun DataFrame.FromParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer into a `DataFrame`.
+- `pub fun DataFrame.FromParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit read options (projection, predicate pushdown, row-group memory limit).
+- `pub fun DataFrame.FromParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet byte buffer with explicit options and returns RowGroup pruning statistics.
+- `pub fun GroupBy.Agg(self, specs: List[AggSpec]) -> Result[DataFrame,DataFrameError]` — Aggregates each group according to `specs` (`Count`, `Sum`, `Mean`, `Min`, `Max`).
+- `pub enum DataFrameErrorKind { ColumnNotFound DuplicateColumn LengthMismatch TypeMismatch InvalidArgument IndexOutOfBounds ParseError ThriftError SnappyError ParquetError }` — Classification of errors returned by `dataframe` APIs.
+- `pub fun DataFrameErrorKind.ToString(self) -> String`
+- `pub struct DataFrameError { pub kind: DataFrameErrorKind pub message: String }` — Structured error value returned across `dataframe`.
+- `pub fun DataFrameError.New(kind: DataFrameErrorKind, message: String) -> DataFrameError`
+- `pub fun DataFrameError.ColumnNotFound(name: String) -> DataFrameError`
+- `pub fun DataFrameError.DuplicateColumn(name: String) -> DataFrameError`
+- `pub fun DataFrameError.LengthMismatch(message: String) -> DataFrameError`
+- `pub fun DataFrameError.TypeMismatch(message: String) -> DataFrameError`
+- `pub fun DataFrameError.InvalidArgument(message: String) -> DataFrameError`
+- `pub fun DataFrameError.IndexOutOfBounds(message: String) -> DataFrameError`
+- `pub fun DataFrameError.ParseError(message: String) -> DataFrameError`
+- `pub fun DataFrameError.ThriftError(message: String) -> DataFrameError`
+- `pub fun DataFrameError.SnappyError(message: String) -> DataFrameError`
+- `pub fun DataFrameError.ParquetError(message: String) -> DataFrameError`
+- `pub fun DataFrameError.ToString(self) -> String`
+- `pub enum ParquetCompression { Uncompressed Snappy Gzip Lz4 Zstd Lz4Raw }` — Parquet compression codec identifiers (`CompressionCodec` in `parquet.thrift`).
+- `pub fun ParquetCompression.ToThriftCode(self) -> I32`
+- `pub fun ParquetCompression.FromThriftCode(code: I32) -> Result[ParquetCompression,DataFrameError]`
+- `pub fun ParquetCompression.ToString(self) -> String`
+- `pub const PQ_TYPE_BOOLEAN: I32` — Parquet physical types (`Type` in `parquet.thrift`).
+- `pub const PQ_TYPE_INT32: I32` — Parquet physical types (`Type` in `parquet.thrift`).
+- `pub const PQ_TYPE_INT64: I32` — Parquet physical types (`Type` in `parquet.thrift`).
+- `pub const PQ_TYPE_INT96: I32` — Parquet physical types (`Type` in `parquet.thrift`).
+- `pub const PQ_TYPE_FLOAT: I32`
+- `pub const PQ_TYPE_DOUBLE: I32`
+- `pub const PQ_TYPE_BYTE_ARRAY: I32`
+- `pub const PQ_TYPE_FIXED_LEN_BYTE_ARRAY: I32`
+- `pub const PQ_CONVERTED_UTF8: I32` — Parquet converted types (`ConvertedType` in `parquet.thrift`).
+- `pub const PQ_REP_REQUIRED: I32` — Parquet repetition types (`FieldRepetitionType` in `parquet.thrift`).
+- `pub const PQ_REP_OPTIONAL: I32` — Parquet repetition types (`FieldRepetitionType` in `parquet.thrift`).
+- `pub const PQ_REP_REPEATED: I32` — Parquet repetition types (`FieldRepetitionType` in `parquet.thrift`).
+- `pub const PQ_ENC_PLAIN: I32` — Parquet encodings (`Encoding` in `parquet.thrift`).
+- `pub const PQ_ENC_PLAIN_DICTIONARY: I32` — Parquet encodings (`Encoding` in `parquet.thrift`).
+- `pub const PQ_ENC_RLE: I32` — Parquet encodings (`Encoding` in `parquet.thrift`).
+- `pub const PQ_ENC_BIT_PACKED: I32` — Parquet encodings (`Encoding` in `parquet.thrift`).
+- `pub const PQ_ENC_RLE_DICTIONARY: I32`
+- `pub const PQ_PAGE_DATA: I32` — Parquet page types (`PageType` in `parquet.thrift`).
+- `pub const PQ_PAGE_INDEX: I32` — Parquet page types (`PageType` in `parquet.thrift`).
+- `pub const PQ_PAGE_DICTIONARY: I32` — Parquet page types (`PageType` in `parquet.thrift`).
+- `pub const PQ_PAGE_DATA_V2: I32` — Parquet page types (`PageType` in `parquet.thrift`).
+- `pub const PARQUET_DEFAULT_MAX_ROW_GROUP_BYTES: I64` — Default maximum decompressed byte budget per Parquet row group (256 MiB).
+- `pub const MAX_SNAPPY_UNCOMPRESSED_BYTES: I64` — Conservative default maximum decompressed output per Snappy block (64 MiB).
+- `pub struct ParquetWriteOptions { pub compression: ParquetCompression pub rowGroupSize: I64 pub enableDictionary: Bool pub dictionaryMaxCardinality: I64 pub writeStatistics: Bool }` — Options controlling Parquet serialization.
+- `pub fun ParquetWriteOptions.Default() -> ParquetWriteOptions`
+- `pub fun ParquetWriteOptions.Uncompressed() -> ParquetWriteOptions`
+- `pub struct ParquetReadOptions { pub columns: List[String] pub maxRowGroupBytes: I64 pub predicates: List[ParquetPredicate] }` — Options controlling Parquet deserialization (column projection, predicate pushdown, and row-group memory limit).
+- `pub fun ParquetReadOptions.Default() -> ParquetReadOptions`
+- `pub fun ParquetReadOptions.Project(columns: List[String]) -> ParquetReadOptions`
+- `pub fun ParquetReadOptions.WithPredicates(predicates: List[ParquetPredicate]) -> ParquetReadOptions`
+- `pub fun ParquetReadOptions.ProjectWithPredicates(columns: List[String], predicates: List[ParquetPredicate]) -> ParquetReadOptions`
+- `pub struct ParquetSchemaElement { pub name: String pub hasType: Bool pub physType: I32 pub typeLength: I32 pub hasRepetition: Bool pub repetitionType: I32 pub hasNumChildren: Bool pub numChildren: I32 pub hasConvertedType: Bool pub convertedType: I32 pub isLogicalString: Bool }` — Decoded Parquet `SchemaElement`.
+- `pub struct ParquetColumnMetaData { pub physType: I32 pub encodings: List[I32] pub pathInSchema: List[String] pub codec: I32 pub numValues: I64 pub totalUncompressedSize: I64 pub totalCompressedSize: I64 pub dataPageOffset: I64 pub hasDictionaryPageOffset: Bool pub dictionaryPageOffset: I64 pub hasStatistics: Bool pub statistics: ParquetStatistics }` — Decoded Parquet `ColumnMetaData`.
+- `pub struct ParquetColumnChunk { pub fileOffset: I64 pub hasMetaData: Bool pub metaData: ParquetColumnMetaData }` — Decoded Parquet `ColumnChunk`.
+- `pub struct ParquetRowGroup { pub columns: List[ParquetColumnChunk] pub totalByteSize: I64 pub numRows: I64 }` — Decoded Parquet `RowGroup`.
+- `pub struct ParquetFileMetaData { pub version: I32 pub schema: List[ParquetSchemaElement] pub numRows: I64 pub rowGroups: List[ParquetRowGroup] pub createdBy: String }` — Decoded Parquet `FileMetaData`.
+- `pub struct ParquetDataPageHeader { pub numValues: I32 pub encoding: I32 pub defLevelEncoding: I32 pub repLevelEncoding: I32 }` — Decoded Parquet `DataPageHeader`.
+- `pub struct ParquetPageHeader { pub pageType: I32 pub uncompressedPageSize: I32 pub compressedPageSize: I32 pub hasDataPageHeader: Bool pub dataPageHeader: ParquetDataPageHeader pub hasDictionaryPageHeader: Bool pub dictionaryPageHeader: ParquetDictionaryPageHeader pub hasDataPageHeaderV2: Bool pub dataPageHeaderV2: ParquetDataPageHeaderV2 }` — Decoded Parquet `PageHeader`.
+- `pub fun SnappyCompress(src: List[U8]) -> List[U8]` — Compresses `src` using the standard Snappy raw block format (compatible with Apache Parquet `SNAPPY`).
+- `pub fun SnappyDecompress(src: List[U8]) -> Result[List[U8],DataFrameError]` — Decompresses a Snappy raw block buffer back to its original bytes.
+- `pub fun SnappyDecompressWithLimit(src: List[U8], maxUncompressedBytes: I64) -> Result[List[U8],DataFrameError]` — Decompresses a Snappy raw block buffer with an explicit maximum uncompressed byte budget.
+- `pub fun ParquetCompressPage(codec: ParquetCompression, src: List[U8]) -> Result[List[U8],DataFrameError]` — Compresses a Parquet page payload using `codec`.
+- `pub fun ParquetDecompressPageRange(codec: ParquetCompression, data: List[U8], start: I64, compSize: I64, uncompSize: I64, maxBytes: I64) -> Result[List[U8],DataFrameError]` — Decompresses a Parquet page payload slice `data[start .. start + compSize]` with a strict
+- `pub struct ParquetDictionaryPageHeader { pub numValues: I32 pub encoding: I32 pub isSorted: Bool }` — Decoded Parquet `DictionaryPageHeader` (`parquet.thrift`).
+- `pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8]` — Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
+- `pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> Result[List[U32],DataFrameError]` — Decodes `count` integers from Parquet's RLE/Bit-Packing Hybrid byte stream.
+- `pub fun WriteParquet(df: DataFrame) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer with default options (Snappy compression).
+- `pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> Result[List[U8],DataFrameError]` — Serializes `df` to an Apache Parquet byte buffer according to `opts`.
+- `pub fun ReadParquetMetaData(data: List[U8]) -> Result[ParquetFileMetaData,DataFrameError]` — Validates Parquet magic bytes and decodes the Thrift `FileMetaData` footer without copying footer bytes.
+- `pub fun ReadParquet(data: List[U8]) -> Result[DataFrame,DataFrameError]` — Decodes a standard Apache Parquet file buffer into a `DataFrame`.
+- `pub fun ReadParquetWith(data: List[U8], opts: ParquetReadOptions) -> Result[DataFrame,DataFrameError]` — Decodes an Apache Parquet file buffer with optional column projection, predicate pushdown, and row-group memory limits.
+- `pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Result[ParquetReadResult,DataFrameError]` — Decodes an Apache Parquet file buffer with options and returns both the `DataFrame` and RowGroup pruning statistics.
+- `pub enum ParquetFilterOp { Eq NotEq Lt LtEq Gt GtEq IsNull IsNotNull }` — Comparison operator for RowGroup-level Predicate Pushdown against Parquet `Statistics`.
+- `pub struct ParquetPredicate { pub column: String pub op: ParquetFilterOp pub value: Scalar }` — Column filter predicate evaluated against RowGroup `Statistics` to skip irrelevant RowGroups.
+- `pub fun ParquetPredicate.Eq(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.NotEq(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.Lt(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.LtEq(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.Gt(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.GtEq(column: String, value: Scalar) -> ParquetPredicate`
+- `pub fun ParquetPredicate.IsNull(column: String) -> ParquetPredicate`
+- `pub fun ParquetPredicate.IsNotNull(column: String) -> ParquetPredicate`
+- `pub struct ParquetReadStats { pub totalRowGroups: I64 pub readRowGroups: I64 pub skippedRowGroups: I64 pub totalRowsInFile: I64 pub rowsRead: I64 }` — RowGroup pruning and row-count diagnostics returned by `ReadParquetWithStats`.
+- `pub struct ParquetReadResult { pub frame: DataFrame pub stats: ParquetReadStats }` — Result pair returned by `ReadParquetWithStats` / `DataFrame.FromParquetWithStats`.
+- `pub struct ParquetStatistics { pub hasNullCount: Bool pub nullCount: I64 pub hasMinValue: Bool pub minValue: List[U8] pub hasMaxValue: Bool pub maxValue: List[U8] pub isMinValueExact: Bool pub isMaxValueExact: Bool }` — Column chunk `Statistics` (`parquet.thrift`) holding canonical `min_value`, `max_value`, and `null_count`.
+- `pub fun ParquetStatistics.MinInt64(self) -> Option[I64]`
+- `pub fun ParquetStatistics.MaxInt64(self) -> Option[I64]`
+- `pub fun ParquetStatistics.MinFloat64(self) -> Option[F64]`
+- `pub fun ParquetStatistics.MaxFloat64(self) -> Option[F64]`
+- `pub fun ParquetStatistics.MinBool(self) -> Option[Bool]`
+- `pub fun ParquetStatistics.MaxBool(self) -> Option[Bool]`
+- `pub fun ParquetStatistics.MinUtf8(self) -> Option[String]`
+- `pub fun ParquetStatistics.MaxUtf8(self) -> Option[String]`
+- `pub fun ParquetStatistics.MinBinary(self) -> Option[List[U8]]`
+- `pub fun ParquetStatistics.MaxBinary(self) -> Option[List[U8]]`
+- `pub fun ComputeColumnStatistics(col: Series, rowStart: I64, rowCount: I64) -> ParquetStatistics` — Computes Apache Parquet column chunk `Statistics` (`min_value`, `max_value`, `null_count`)
+- `pub struct ParquetDataPageHeaderV2 { pub numValues: I32 pub numNulls: I32 pub numRows: I32 pub encoding: I32 pub defLevelsByteLen: I32 pub repLevelsByteLen: I32 pub isCompressed: Bool }` — Decoded Parquet `DataPageHeaderV2` (`parquet.thrift`).
+- `pub enum DataType { Int64 Float64 Bool Utf8 Binary }` — Supported columnar physical/logical data types for `Series`.
+- `pub fun DataType.ToString(self) -> String`
+- `pub enum Scalar { Null Int64(I64) Float64(F64) Bool(Bool) Utf8(String) Binary(List[U8]) }` — Dynamically typed nullable cell value returned by row/cell accessors.
+- `pub fun Scalar.IsNull(self) -> Bool`
+- `pub fun Scalar.AsInt64(self) -> Option[I64]`
+- `pub fun Scalar.AsFloat64(self) -> Option[F64]`
+- `pub fun Scalar.AsBool(self) -> Option[Bool]`
+- `pub fun Scalar.AsUtf8(self) -> Option[String]`
+- `pub fun Scalar.AsBinary(self) -> Option[List[U8]]`
+- `pub fun Scalar.Equals(self, other: Scalar) -> Bool`
+- `pub fun Scalar.ToString(self) -> String`
+- `pub fun F32ToBits(v: F32) -> U32` — Reinterprets an IEEE-754 `F32` as its raw 32-bit unsigned bit pattern.
+- `pub fun F32FromBits(bits: U32) -> F32` — Reinterprets a raw 32-bit unsigned bit pattern as an IEEE-754 `F32`.
+- `pub fun F64ToBits(v: F64) -> U64` — Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned bit pattern.
+- `pub fun F64FromBits(bits: U64) -> F64` — Reinterprets a raw 64-bit unsigned bit pattern as an IEEE-754 `F64`.
+- `pub fun IsF64NaN(v: F64) -> Bool`
+- `pub fun IsF64Inf(v: F64) -> Bool`
+- `pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool`
+- `pub fun CloneBytes(src: List[U8]) -> List[U8]`
+- `pub fun CompareBytes(a: List[U8], b: List[U8]) -> I64`
+- `pub fun CompareStrings(a: String, b: String) -> I64`
+- `pub fun BytesToHex(data: List[U8]) -> String`
+- `pub fun FormatF64Clean(v: F64) -> String`
+- `pub fun Base64Encode(data: List[U8]) -> String` — Base64 encodes binary bytes into a standard RFC 4648 string.
+- `pub struct Series { pub name: String pub dtype: DataType pub validity: List[Bool] /* private fields */ }` — Columnar typed array with an explicit per-element validity bitmap (`true` = valid, `false` = null).
+- `pub fun Series.Empty(name: String, dtype: DataType) -> Series` — Creates an empty `Series` with the given `name` and `dtype`.
+- `pub fun Series.FromInt64(name: String, values: List[I64]) -> Series` — Creates a non-null `Int64` `Series`.
+- `pub fun Series.FromOptInt64(name: String, values: List[Option[I64]]) -> Series` — Creates a nullable `Int64` `Series` from optional values.
+- `pub fun Series.FromInt64WithValidity(name: String, values: List[I64], validity: List[Bool]) -> Result[Series,DataFrameError]` — Creates a nullable `Int64` `Series` with an explicit validity bitmap.
+- `pub fun Series.FromFloat64(name: String, values: List[F64]) -> Series` — Creates a non-null `Float64` `Series`.
+- `pub fun Series.FromOptFloat64(name: String, values: List[Option[F64]]) -> Series` — Creates a nullable `Float64` `Series` from optional values.
+- `pub fun Series.FromFloat64WithValidity(name: String, values: List[F64], validity: List[Bool]) -> Result[Series,DataFrameError]` — Creates a nullable `Float64` `Series` with an explicit validity bitmap.
+- `pub fun Series.FromBool(name: String, values: List[Bool]) -> Series` — Creates a non-null `Bool` `Series`.
+- `pub fun Series.FromOptBool(name: String, values: List[Option[Bool]]) -> Series` — Creates a nullable `Bool` `Series` from optional values.
+- `pub fun Series.FromUtf8(name: String, values: List[String]) -> Series` — Creates a non-null `Utf8` `Series`.
+- `pub fun Series.FromOptUtf8(name: String, values: List[Option[String]]) -> Series` — Creates a nullable `Utf8` `Series` from optional values.
+- `pub fun Series.FromBinary(name: String, values: List[List[U8]]) -> Series` — Creates a non-null `Binary` `Series`.
+- `pub fun Series.FromOptBinary(name: String, values: List[Option[List[U8]]]) -> Series` — Creates a nullable `Binary` `Series` from optional values.
+- `pub fun Series.FromScalars(name: String, dtype: DataType, values: List[Scalar]) -> Result[Series,DataFrameError]` — Creates a `Series` of `dtype` populated from typed `Scalar` cells.
+- `pub fun Series.Len(self) -> I64` — Returns the number of elements in the `Series`.
+- `pub fun Series.IsEmpty(self) -> Bool` — Returns `true` if the `Series` has zero elements.
+- `pub fun Series.IsNull(self, idx: I64) -> Bool` — Returns `true` if row `idx` is null (or out of range).
+- `pub fun Series.NullCount(self) -> I64` — Returns the number of null entries in this `Series`.
+- `pub fun Series.ValidCount(self) -> I64` — Returns the number of non-null entries in this `Series`.
+- `pub fun Series.Rename(self, newName: String) -> Series` — Returns a renamed view of this `Series` sharing its immutable columnar storage in O(1).
+- `pub fun Series.Get(self, idx: I64) -> Result[Scalar,DataFrameError]`
+- `pub fun Series.GetInt64(self, idx: I64) -> Option[I64]` — Returns the optional `I64` at `idx` (`.None` if null, wrong type, or out of bounds).
+- `pub fun Series.GetFloat64(self, idx: I64) -> Option[F64]` — Returns the optional `F64` at `idx` (also converts `Int64` if called on `Int64` series).
+- `pub fun Series.GetBool(self, idx: I64) -> Option[Bool]` — Returns the optional `Bool` at `idx`.
+- `pub fun Series.GetUtf8(self, idx: I64) -> Option[String]` — Returns the optional `String` at `idx`.
+- `pub fun Series.GetBinary(self, idx: I64) -> Option[List[U8]]` — Returns the optional `List[U8]` at `idx`.
+- `pub fun Series.FormatValue(self, idx: I64) -> String` — Formats row `idx` as a human-readable string (`"null"` when missing).
+- `pub fun Series.Slice(self, offset: I64, length: I64) -> Series` — Returns a slice `[offset, offset + length)` clamped to valid bounds without intermediate index allocation.
+- `pub fun Series.Take(self, indices: List[I64]) -> Series` — Gathers rows according to `indices` (negative indices produce null slots).
+- `pub fun Series.CompareRows(self, i: I64, j: I64, ascending: Bool) -> I64` — Compares two rows `i` and `j`, placing nulls strictly last regardless of sort direction.
+- `pub fun Series.Sum(self) -> Option[F64]` — Computes the sum of non-null numeric entries as `F64`, or `.None` if non-numeric or all null.
+- `pub fun Series.Mean(self) -> Option[F64]` — Computes the arithmetic mean of non-null numeric entries as `F64`.
+- `pub fun Series.Std(self) -> Option[F64]` — Computes the sample standard deviation (`ddof = 1`, or `0.0` for single value) of numeric entries.
+- `pub fun Series.Min(self) -> Option[F64]` — Returns the minimum non-null numeric value as `F64`.
+- `pub fun Series.Max(self) -> Option[F64]` — Returns the maximum non-null numeric value as `F64`.
+- `pub fun Series.KeyString(self, idx: I64) -> String` — Returns a collision-free canonical key string for row `idx` (used by `GroupBy` and joins).
+- `pub fun Series.RawInt64(self) -> List[I64]` — Returns a defensive copy of the underlying `Int64` storage (valid where `validity[i] == true`).
+- `pub fun Series.RawFloat64(self) -> List[F64]` — Returns a defensive copy of the underlying `Float64` storage (valid where `validity[i] == true`).
+- `pub fun Series.RawBool(self) -> List[Bool]` — Returns a defensive copy of the underlying `Bool` storage (valid where `validity[i] == true`).
+- `pub fun Series.RawUtf8(self) -> List[String]` — Returns a defensive copy of the underlying `Utf8` storage (valid where `validity[i] == true`).
+- `pub fun Series.RawBinary(self) -> List[List[U8]]` — Returns a defensive copy of the underlying `Binary` storage (valid where `validity[i] == true`).
+- `pub const THRIFT_STOP: U8`
+- `pub const THRIFT_BOOL_TRUE: U8`
+- `pub const THRIFT_BOOL_FALSE: U8`
+- `pub const THRIFT_BYTE: U8`
+- `pub const THRIFT_I16: U8`
+- `pub const THRIFT_I32: U8`
+- `pub const THRIFT_I64: U8`
+- `pub const THRIFT_DOUBLE: U8`
+- `pub const THRIFT_BINARY: U8`
+- `pub const THRIFT_LIST: U8`
+- `pub const THRIFT_SET: U8`
+- `pub const THRIFT_MAP: U8`
+- `pub const THRIFT_STRUCT: U8`
+- `pub fun ZigZagEncode32(n: I32) -> U32` — Encodes a signed 32-bit integer using ZigZag encoding.
+- `pub fun ZigZagDecode32(u: U32) -> I32` — Decodes a ZigZag-encoded 32-bit unsigned integer back to signed `I32`.
+- `pub fun ZigZagEncode64(n: I64) -> U64` — Encodes a signed 64-bit integer using ZigZag encoding.
+- `pub fun ZigZagDecode64(u: U64) -> I64` — Decodes a ZigZag-encoded 64-bit unsigned integer back to signed `I64`.
+- `pub fun AppendVarint32(buf: List[U8], val: U32)` — Appends an unsigned LEB128 varint (up to 32 bits) to `buf`.
+- `pub fun AppendVarint64(buf: List[U8], val: U64)` — Appends an unsigned LEB128 varint (up to 64 bits) to `buf`.
+- `pub struct ThriftFieldHeader { pub stop: Bool pub fieldId: I16 pub fieldType: U8 }` — Decoded Thrift Compact struct field header.
+- `pub struct ThriftListHeader { pub elemType: U8 pub size: I64 }` — Decoded Thrift Compact list/set header.
+- `pub struct ThriftMapHeader { pub keyType: U8 pub valType: U8 pub size: I64 }` — Decoded Thrift Compact map header.
+- `pub struct ThriftWriter { /* private fields */ }` — Streaming Apache Thrift Compact Protocol encoder.
+- `pub fun ThriftWriter.New() -> ThriftWriter`
+- `pub fun ThriftWriter.Bytes(self) -> List[U8]`
+- `pub fun ThriftWriter.Len(self) -> I64`
+- `pub fun ThriftWriter.BeginStruct(var self)`
+- `pub fun ThriftWriter.EndStruct(var self)`
+- `pub fun ThriftWriter.WriteFieldHeader(var self, fieldId: I16, fieldType: U8)`
+- `pub fun ThriftWriter.WriteBoolField(var self, fieldId: I16, val: Bool)`
+- `pub fun ThriftWriter.WriteByteField(var self, fieldId: I16, val: I8)`
+- `pub fun ThriftWriter.WriteI16Field(var self, fieldId: I16, val: I16)`
+- `pub fun ThriftWriter.WriteI32Field(var self, fieldId: I16, val: I32)`
+- `pub fun ThriftWriter.WriteI64Field(var self, fieldId: I16, val: I64)`
+- `pub fun ThriftWriter.WriteDoubleField(var self, fieldId: I16, val: F64)`
+- `pub fun ThriftWriter.WriteBinaryField(var self, fieldId: I16, data: List[U8])`
+- `pub fun ThriftWriter.WriteStringField(var self, fieldId: I16, s: String)`
+- `pub fun ThriftWriter.WriteStructField(var self, fieldId: I16)`
+- `pub fun ThriftWriter.WriteListField(var self, fieldId: I16, elemType: U8, size: I64)`
+- `pub fun ThriftWriter.WriteListHeader(var self, elemType: U8, size: I64)`
+- `pub fun ThriftWriter.WriteBoolElem(var self, val: Bool)`
+- `pub fun ThriftWriter.WriteByte(var self, val: I8)`
+- `pub fun ThriftWriter.WriteI16(var self, val: I16)`
+- `pub fun ThriftWriter.WriteI32(var self, val: I32)`
+- `pub fun ThriftWriter.WriteI64(var self, val: I64)`
+- `pub fun ThriftWriter.WriteDouble(var self, val: F64)` — Writes an IEEE-754 double in 8-byte little-endian order per Thrift Compact Protocol.
+- `pub fun ThriftWriter.WriteBinary(var self, data: List[U8])`
+- `pub fun ThriftWriter.WriteString(var self, s: String)`
+- `pub struct ThriftReader { /* private fields */ }` — Streaming Apache Thrift Compact Protocol decoder.
+- `pub fun ThriftReader.New(data: List[U8]) -> ThriftReader`
+- `pub fun ThriftReader.NewAt(data: List[U8], offset: I64) -> ThriftReader`
+- `pub fun ThriftReader.NewRange(data: List[U8], offset: I64, end: I64) -> ThriftReader`
+- `pub fun ThriftReader.Pos(self) -> I64`
+- `pub fun ThriftReader.Remaining(self) -> I64`
+- `pub fun ThriftReader.ReadByteRaw(var self) -> Result[U8,DataFrameError]`
+- `pub fun ThriftReader.ReadVarint32(var self) -> Result[U32,DataFrameError]`
+- `pub fun ThriftReader.ReadVarint64(var self) -> Result[U64,DataFrameError]`
+- `pub fun ThriftReader.BeginStruct(var self)`
+- `pub fun ThriftReader.EndStruct(var self)`
+- `pub fun ThriftReader.ReadFieldHeader(var self) -> Result[ThriftFieldHeader,DataFrameError]`
+- `pub fun ThriftReader.ReadBoolElem(var self) -> Result[Bool,DataFrameError]`
+- `pub fun ThriftReader.ReadI8(var self) -> Result[I8,DataFrameError]`
+- `pub fun ThriftReader.ReadI16(var self) -> Result[I16,DataFrameError]`
+- `pub fun ThriftReader.ReadI32(var self) -> Result[I32,DataFrameError]`
+- `pub fun ThriftReader.ReadI64(var self) -> Result[I64,DataFrameError]`
+- `pub fun ThriftReader.ReadDouble(var self) -> Result[F64,DataFrameError]`
+- `pub fun ThriftReader.ReadBinary(var self) -> Result[List[U8],DataFrameError]`
+- `pub fun ThriftReader.ReadString(var self) -> Result[String,DataFrameError]`
+- `pub fun ThriftReader.ReadListHeader(var self) -> Result[ThriftListHeader,DataFrameError]`
+- `pub fun ThriftReader.ReadMapHeader(var self) -> Result[ThriftMapHeader,DataFrameError]`
+- `pub fun ThriftReader.Skip(var self, fieldType: U8) -> Result[Unit,DataFrameError]` — Recursively skips a field value of `fieldType` (for forward-compatible Thrift struct decoding).
+

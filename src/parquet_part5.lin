@@ -1,0 +1,175 @@
+import core.bits
+
+fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8], startPos: I64, endPos: I64, physType: I32, validStart: I64, count: I64) -> Unit ! DataFrameError {
+	var pos = startPos
+	let valid = dest.validity
+	if physType == PQ_TYPE_BOOLEAN {
+		let out = dest.boolData
+		var bitIdx: I64 = 0
+		var i: I64 = 0
+		for i < count {
+			if !valid[validStart + i] {
+				out.Push(false)
+			} else {
+				let byteIdx = pos + (bitIdx >> 3)
+				if byteIdx >= endPos {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN BOOLEAN data"))
+				}
+				let bit = pageBytes[byteIdx] >> (bitIdx & 7) as U8 & 1u8
+				out.Push(bit != 0u8)
+				bitIdx += 1
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_INT32 {
+		let out = dest.int64Data
+		var i: I64 = 0
+		for i < count {
+			if !valid[validStart + i] {
+				out.Push(0)
+			} else {
+				if pos + 4 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN INT32 data"))
+				}
+				let v = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I32 as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN INT32 data"))
+				}
+				pos += 4
+				out.Push(v)
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_INT64 {
+		let out = dest.int64Data
+		out.Reserve(count)
+		var i: I64 = 0
+		for i < count {
+			if !valid[validStart + i] {
+				out.Push(0)
+			} else {
+				if pos + 8 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN INT64 data"))
+				}
+				let v = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => raw as I64
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN INT64 data"))
+				}
+				pos += 8
+				out.Push(v)
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_FLOAT {
+		let out = dest.float64Data
+		var i: I64 = 0
+		for i < count {
+			if !valid[validStart + i] {
+				out.Push(0.0)
+			} else {
+				if pos + 4 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN FLOAT data"))
+				}
+				let f = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => F32FromBits(raw)
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN FLOAT data"))
+				}
+				pos += 4
+				out.Push(f as F64)
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_DOUBLE {
+		let out = dest.float64Data
+		out.Reserve(count)
+		var i: I64 = 0
+		for i < count {
+			if !valid[validStart + i] {
+				out.Push(0.0)
+			} else {
+				if pos + 8 > endPos {
+					return .Err(DataFrameError.ParquetError("truncated PLAIN DOUBLE data"))
+				}
+				let d = match bits.ReadU64LE(pageBytes.AsSlice(), pos) {
+					.Some(raw) => F64FromBits(raw)
+					.None => return .Err(DataFrameError.ParquetError("truncated PLAIN DOUBLE data"))
+				}
+				pos += 8
+				out.Push(d)
+			}
+			i += 1
+		}
+		return .Ok(.())
+	}
+
+	if physType == PQ_TYPE_BYTE_ARRAY {
+		let isUtf8 = match dest.dtype {
+			.Utf8 => true
+			_ => false
+		}
+		if isUtf8 {
+			let out = dest.utf8Data
+			var i: I64 = 0
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push("")
+				} else {
+					if pos + 4 > endPos {
+						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
+					let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+						.Some(raw) => raw as I64
+						.None => return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
+					pos += 4
+					if blen < 0 || pos + blen > endPos {
+						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY payload"))
+					}
+					out.Push(String.FromBytes(pageBytes.AsSlice()[pos..pos + blen]))
+					pos += blen
+				}
+				i += 1
+			}
+		} else {
+			let out = dest.binaryData
+			var i: I64 = 0
+			for i < count {
+				if !valid[validStart + i] {
+					out.Push([])
+				} else {
+					if pos + 4 > endPos {
+						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
+					let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
+						.Some(raw) => raw as I64
+						.None => return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY length"))
+					}
+					pos += 4
+					if blen < 0 || pos + blen > endPos {
+						return .Err(DataFrameError.ParquetError("truncated PLAIN BYTE_ARRAY payload"))
+					}
+					let bytes = List[U8].WithCapacity(blen)
+					bytes.AppendSlice(pageBytes.AsSlice()[pos..pos + blen])
+					out.Push(bytes)
+					pos += blen
+				}
+				i += 1
+			}
+		}
+		return .Ok(.())
+	}
+
+	.Err(DataFrameError.ParquetError("unsupported Parquet physical type in PLAIN decoder"))
+}

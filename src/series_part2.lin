@@ -1,0 +1,495 @@
+import core.math
+import core.mem
+import std.encoding
+
+def Series {
+	/// Creates an empty `Series` with the given `name` and `dtype`.
+	pub fun Empty(name: String, dtype: DataType) -> Series {
+		Series{
+			name: name
+			dtype: dtype
+			validity: []
+			int64Data: []
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a non-null `Int64` `Series`.
+
+	pub fun FromInt64(name: String, values: List[I64]) -> Series {
+		let copy = List[I64].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
+		Series{
+			name: name
+			dtype: .Int64
+			validity: MakeAllValid(copy.Len())
+			int64Data: copy
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Int64` `Series` from optional values.
+
+	pub fun FromOptInt64(name: String, values: List[?I64]) -> Series {
+		let data = List[I64].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
+		for opt in values {
+			match opt {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(0)
+					valid.Push(false)
+				}
+			}
+		}
+		Series{
+			name: name
+			dtype: .Int64
+			validity: valid
+			int64Data: data
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Int64` `Series` with an explicit validity bitmap.
+
+	pub fun FromInt64WithValidity(name: String, values: List[I64], validity: List[Bool]) -> Series ! DataFrameError {
+		if values.Len() != validity.Len() {
+			return .Err(DataFrameError.LengthMismatch("values and validity lengths must match"))
+		}
+		let copy = List[I64].WithCapacity(values.Len())
+		let vcopy = List[Bool].WithCapacity(validity.Len())
+		copy.AppendSlice(values.AsSlice())
+		vcopy.AppendSlice(validity.AsSlice())
+		.Ok(Series{
+			name: name
+			dtype: .Int64
+			validity: vcopy
+			int64Data: copy
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		})
+	}
+
+	/// Creates a non-null `Float64` `Series`.
+
+	pub fun FromFloat64(name: String, values: List[F64]) -> Series {
+		let copy = List[F64].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
+		Series{
+			name: name
+			dtype: .Float64
+			validity: MakeAllValid(copy.Len())
+			int64Data: []
+			float64Data: copy
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Float64` `Series` from optional values.
+
+	pub fun FromOptFloat64(name: String, values: List[?F64]) -> Series {
+		let data = List[F64].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
+		for opt in values {
+			match opt {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(0.0)
+					valid.Push(false)
+				}
+			}
+		}
+		Series{
+			name: name
+			dtype: .Float64
+			validity: valid
+			int64Data: []
+			float64Data: data
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Float64` `Series` with an explicit validity bitmap.
+
+	pub fun FromFloat64WithValidity(name: String, values: List[F64], validity: List[Bool]) -> Series ! DataFrameError {
+		if values.Len() != validity.Len() {
+			return .Err(DataFrameError.LengthMismatch("values and validity lengths must match"))
+		}
+		let copy = List[F64].WithCapacity(values.Len())
+		let vcopy = List[Bool].WithCapacity(validity.Len())
+		copy.AppendSlice(values.AsSlice())
+		vcopy.AppendSlice(validity.AsSlice())
+		.Ok(Series{
+			name: name
+			dtype: .Float64
+			validity: vcopy
+			int64Data: []
+			float64Data: copy
+			boolData: []
+			utf8Data: []
+			binaryData: []
+		})
+	}
+
+	/// Creates a non-null `Bool` `Series`.
+
+	pub fun FromBool(name: String, values: List[Bool]) -> Series {
+		let copy = List[Bool].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
+		Series{
+			name: name
+			dtype: .Bool
+			validity: MakeAllValid(copy.Len())
+			int64Data: []
+			float64Data: []
+			boolData: copy
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Bool` `Series` from optional values.
+
+	pub fun FromOptBool(name: String, values: List[?Bool]) -> Series {
+		let data = List[Bool].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
+		for opt in values {
+			match opt {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push(false)
+					valid.Push(false)
+				}
+			}
+		}
+		Series{
+			name: name
+			dtype: .Bool
+			validity: valid
+			int64Data: []
+			float64Data: []
+			boolData: data
+			utf8Data: []
+			binaryData: []
+		}
+	}
+
+	/// Creates a non-null `Utf8` `Series`.
+
+	pub fun FromUtf8(name: String, values: List[String]) -> Series {
+		let copy = List[String].WithCapacity(values.Len())
+		copy.AppendSlice(values.AsSlice())
+		Series{
+			name: name
+			dtype: .Utf8
+			validity: MakeAllValid(copy.Len())
+			int64Data: []
+			float64Data: []
+			boolData: []
+			utf8Data: copy
+			binaryData: []
+		}
+	}
+
+	/// Creates a nullable `Utf8` `Series` from optional values.
+
+	pub fun FromOptUtf8(name: String, values: List[?String]) -> Series {
+		let data = List[String].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
+		for opt in values {
+			match opt {
+				.Some(v) => {
+					data.Push(v)
+					valid.Push(true)
+				}
+				.None => {
+					data.Push("")
+					valid.Push(false)
+				}
+			}
+		}
+		Series{
+			name: name
+			dtype: .Utf8
+			validity: valid
+			int64Data: []
+			float64Data: []
+			boolData: []
+			utf8Data: data
+			binaryData: []
+		}
+	}
+
+	/// Creates a non-null `Binary` `Series`.
+
+	pub fun FromBinary(name: String, values: List[List[U8]]) -> Series {
+		let copy = List[List[U8]].WithCapacity(values.Len())
+		for v in values {
+			copy.Push(CloneBytes(v))
+		}
+		Series{
+			name: name
+			dtype: .Binary
+			validity: MakeAllValid(copy.Len())
+			int64Data: []
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: copy
+		}
+	}
+
+	/// Creates a nullable `Binary` `Series` from optional values.
+
+	pub fun FromOptBinary(name: String, values: List[?List[U8]]) -> Series {
+		let data = List[List[U8]].WithCapacity(values.Len())
+		let valid = List[Bool].WithCapacity(values.Len())
+		for opt in values {
+			match opt {
+				.Some(v) => {
+					data.Push(CloneBytes(v))
+					valid.Push(true)
+				}
+				.None => {
+					data.Push([])
+					valid.Push(false)
+				}
+			}
+		}
+		Series{
+			name: name
+			dtype: .Binary
+			validity: valid
+			int64Data: []
+			float64Data: []
+			boolData: []
+			utf8Data: []
+			binaryData: data
+		}
+	}
+
+	/// Creates a `Series` of `dtype` populated from typed `Scalar` cells.
+
+	pub fun FromScalars(name: String, dtype: DataType, values: List[Scalar]) -> Series ! DataFrameError {
+		match dtype {
+			.Int64 => {
+				let data = List[I64].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
+				for s in values {
+					match s {
+						.Null => {
+							data.Push(0)
+							valid.Push(false)
+						}
+						.Int64(v) => {
+							data.Push(v)
+							valid.Push(true)
+						}
+						_ => return .Err(DataFrameError.TypeMismatch("expected Int64 scalar for column " + name))
+					}
+				}
+				.Ok(Series{
+					name: name
+					dtype: .Int64
+					validity: valid
+					int64Data: data
+					float64Data: []
+					boolData: []
+					utf8Data: []
+					binaryData: []
+				})
+			}
+			.Float64 => {
+				let data = List[F64].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
+				for s in values {
+					match s {
+						.Null => {
+							data.Push(0.0)
+							valid.Push(false)
+						}
+						.Float64(v) => {
+							data.Push(v)
+							valid.Push(true)
+						}
+						.Int64(v) => {
+							data.Push(v as F64)
+							valid.Push(true)
+						}
+						_ => return .Err(DataFrameError.TypeMismatch("expected Float64 scalar for column " + name))
+					}
+				}
+				.Ok(Series{
+					name: name
+					dtype: .Float64
+					validity: valid
+					int64Data: []
+					float64Data: data
+					boolData: []
+					utf8Data: []
+					binaryData: []
+				})
+			}
+			.Bool => {
+				let data = List[Bool].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
+				for s in values {
+					match s {
+						.Null => {
+							data.Push(false)
+							valid.Push(false)
+						}
+						.Bool(v) => {
+							data.Push(v)
+							valid.Push(true)
+						}
+						_ => return .Err(DataFrameError.TypeMismatch("expected Bool scalar for column " + name))
+					}
+				}
+				.Ok(Series{
+					name: name
+					dtype: .Bool
+					validity: valid
+					int64Data: []
+					float64Data: []
+					boolData: data
+					utf8Data: []
+					binaryData: []
+				})
+			}
+			.Utf8 => {
+				let data = List[String].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
+				for s in values {
+					match s {
+						.Null => {
+							data.Push("")
+							valid.Push(false)
+						}
+						.Utf8(v) => {
+							data.Push(v)
+							valid.Push(true)
+						}
+						_ => return .Err(DataFrameError.TypeMismatch("expected Utf8 scalar for column " + name))
+					}
+				}
+				.Ok(Series{
+					name: name
+					dtype: .Utf8
+					validity: valid
+					int64Data: []
+					float64Data: []
+					boolData: []
+					utf8Data: data
+					binaryData: []
+				})
+			}
+			.Binary => {
+				let data = List[List[U8]].WithCapacity(values.Len())
+				let valid = List[Bool].WithCapacity(values.Len())
+				for s in values {
+					match s {
+						.Null => {
+							data.Push([])
+							valid.Push(false)
+						}
+						.Binary(v) => {
+							data.Push(CloneBytes(v))
+							valid.Push(true)
+						}
+						_ => return .Err(DataFrameError.TypeMismatch("expected Binary scalar for column " + name))
+					}
+				}
+				.Ok(Series{
+					name: name
+					dtype: .Binary
+					validity: valid
+					int64Data: []
+					float64Data: []
+					boolData: []
+					utf8Data: []
+					binaryData: data
+				})
+			}
+		}
+	}
+
+	/// Returns the number of elements in the `Series`.
+
+	pub fun Len(self) -> I64 {
+		self.validity.Len()
+	}
+
+	/// Returns `true` if the `Series` has zero elements.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.validity.Len() == 0
+	}
+
+	/// Returns `true` if row `idx` is null (or out of range).
+
+	pub fun IsNull(self, idx: I64) -> Bool {
+		if idx < 0 || idx >= self.validity.Len() { return true }
+		!self.validity[idx]
+	}
+
+	/// Returns the number of null entries in this `Series`.
+
+	pub fun NullCount(self) -> I64 {
+		var nulls: I64 = 0
+		for v in self.validity {
+			if !v {
+				nulls += 1
+			}
+		}
+		nulls
+	}
+
+	/// Returns the number of non-null entries in this `Series`.
+
+	pub fun ValidCount(self) -> I64 {
+		self.Len() - self.NullCount()
+	}
+
+	/// Returns a renamed view of this `Series` sharing its immutable columnar storage in O(1).
+
+	pub fun Rename(self, newName: String) -> Series {
+		Series{
+			name: newName
+			dtype: self.dtype
+			validity: self.validity
+			int64Data: self.int64Data
+			float64Data: self.float64Data
+			boolData: self.boolData
+			utf8Data: self.utf8Data
+			binaryData: self.binaryData
+		}
+	}
+
+	/// Returns the cell at `idx` as a `Scalar`.
+}
