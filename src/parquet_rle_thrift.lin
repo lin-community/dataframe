@@ -98,18 +98,32 @@ fun DecodeRleHybridRange(
 	bitWidth: I64,
 	count: I64,
 ) -> List[U32] ! DataFrameError {
-	let out: List[U32] = []
 	if count < 0 || bitWidth < 0 || bitWidth > 32 {
 		return .Err(DataFrameError.ParquetError("invalid RLE hybrid parameters"))
 	}
+	if start < 0 || end < start || end > data.Len() {
+		return .Err(DataFrameError.ParquetError("truncated RLE hybrid stream"))
+	}
+	let out = List[U32].WithCapacity(count)
 	if count == 0 {
 		return .Ok(out)
 	}
 	if bitWidth == 0 {
-		var i: I64 = 0
-		for i < count {
-			out.Push(0u32)
-			i += 1
+		// SAFETY: `out` was allocated with capacity `count` and all slots are zero-initialized below.
+		unsafe {
+			out.SetLen(count)
+		}
+		let os = out.AsSlice()
+		fixed (os) {
+			// SAFETY: `os` has length `count`; all indices stay in `[0, count)`.
+			unsafe {
+				let op = os.AsPtr()
+				var i: I64 = 0
+				for i < count {
+					*(op + i) = 0u32
+					i += 1
+				}
+			}
 		}
 		return .Ok(out)
 	}
@@ -120,6 +134,7 @@ fun DecodeRleHybridRange(
 	} else {
 		(1u64 << (bitWidth as U64)) - 1u64
 	}
+	let dataSlice = data.AsSlice()
 	var pos = start
 
 	for out.Len() < count {
@@ -133,46 +148,75 @@ fun DecodeRleHybridRange(
 		if (header & 1u32) == 0u32 {
 			// RLE run
 			let runLen = (header >> 1u32) as I64
-			if pos + byteWidth > end {
+			if end - pos < byteWidth {
 				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
 			}
 			var val: U32 = 0u32
 			var bi: I64 = 0
 			for bi < byteWidth {
-				val = val | ((data[pos + bi] as U32) << ((bi * 8) as U32))
+				val = val | ((dataSlice[pos + bi] as U32) << ((bi * 8) as U32))
 				bi += 1
 			}
 			pos += byteWidth
-			var k: I64 = 0
-			for k < runLen && out.Len() < count {
-				out.Push(val)
-				k += 1
+			let rem = count - out.Len()
+			let writeLen = if runLen < rem { runLen } else { rem }
+			if writeLen > 0 {
+				let base = out.Len()
+				// SAFETY: `base + writeLen <= count <= out.Cap()` and every slot `[base, base + writeLen)` is initialized below.
+				unsafe {
+					out.SetLen(base + writeLen)
+				}
+				let os = out.AsSlice()
+				fixed (os) {
+					// SAFETY: `os` has length `base + writeLen`; `base + k < base + writeLen`.
+					unsafe {
+						let op = os.AsPtr() + base
+						var k: I64 = 0
+						for k < writeLen {
+							*(op + k) = val
+							k += 1
+						}
+					}
+				}
 			}
 		} else {
 			// Bit-packed run
 			let numGroups = (header >> 1u32) as I64
-			let totalBytes = numGroups * bitWidth
-			if pos + totalBytes > end {
+			if numGroups > (end - pos) / bitWidth {
 				return .Err(DataFrameError.ParquetError("truncated bit-packed run"))
 			}
+			let totalBytes = numGroups * bitWidth
 			let totalVals = numGroups * 8
-			var bitBuf: U64 = 0u64
-			var bitsInBuf: I64 = 0
 			let endPos = pos + totalBytes
-			var vIdx: I64 = 0
-			for vIdx < totalVals {
-				for bitsInBuf < bitWidth && pos < endPos {
-					bitBuf = bitBuf | ((data[pos] as U64) << (bitsInBuf as U64))
-					bitsInBuf += 8
-					pos += 1
+			let rem = count - out.Len()
+			let writeVals = if totalVals < rem { totalVals } else { rem }
+			let base = out.Len()
+			// SAFETY: `base + writeVals <= count <= out.Cap()` and every slot `[base, base + writeVals)` is initialized below.
+			unsafe {
+				out.SetLen(base + writeVals)
+			}
+			let os = out.AsSlice()
+			fixed (dataSlice, os) {
+				// SAFETY: `dataSlice` is pinned with `endPos <= end <= dataSlice.Len()`;
+				// `os` is pinned with length `base + writeVals <= count`.
+				unsafe {
+					let dp = dataSlice.AsPtr()
+					let op = os.AsPtr() + base
+					var bitBuf: U64 = 0u64
+					var bitsInBuf: I64 = 0
+					var vIdx: I64 = 0
+					for vIdx < writeVals {
+						for bitsInBuf < bitWidth && pos < endPos {
+							bitBuf = bitBuf | ((*(dp + pos) as U64) << (bitsInBuf as U64))
+							bitsInBuf += 8
+							pos += 1
+						}
+						*(op + vIdx) = (bitBuf & mask) as U32
+						bitBuf = bitBuf >> (bitWidth as U64)
+						bitsInBuf -= bitWidth
+						vIdx += 1
+					}
 				}
-				let v = (bitBuf & mask) as U32
-				bitBuf = bitBuf >> (bitWidth as U64)
-				bitsInBuf -= bitWidth
-				if out.Len() < count {
-					out.Push(v)
-				}
-				vIdx += 1
 			}
 			pos = endPos
 		}
@@ -190,9 +234,14 @@ fun DecodeRleHybridBoolRangeInto(
 	if count < 0 {
 		return .Err(DataFrameError.ParquetError("invalid RLE hybrid count"))
 	}
+	if start < 0 || end < start || end > data.Len() {
+		return .Err(DataFrameError.ParquetError("truncated RLE hybrid stream"))
+	}
 	if count == 0 {
 		return .Ok(.())
 	}
+	dest.Reserve(count)
+	let dataSlice = data.AsSlice()
 	var decoded: I64 = 0
 	var pos = start
 	for decoded < count {
@@ -205,25 +254,41 @@ fun DecodeRleHybridBoolRangeInto(
 
 		if (header & 1u32) == 0u32 {
 			let runLen = (header >> 1u32) as I64
-			if pos + 1 > end {
+			if end - pos < 1 {
 				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
 			}
-			let isValid = data[pos] != 0u8
+			let isValid = dataSlice[pos] != 0u8
 			pos += 1
-			var k: I64 = 0
-			for k < runLen && decoded < count {
-				dest.Push(isValid)
-				decoded += 1
-				k += 1
+			let rem = count - decoded
+			let writeLen = if runLen < rem { runLen } else { rem }
+			if writeLen > 0 {
+				let base = dest.Len()
+				// SAFETY: `dest.Reserve(count)` ensures capacity >= `base + writeLen`; every slot `[base, base + writeLen)` is written below.
+				unsafe {
+					dest.SetLen(base + writeLen)
+				}
+				let ds = dest.AsSlice()
+				fixed (ds) {
+					// SAFETY: `ds` is pinned with length `base + writeLen`; writes stay in `[base, base + writeLen)`.
+					unsafe {
+						let dp = ds.AsPtr() + base
+						var k: I64 = 0
+						for k < writeLen {
+							*(dp + k) = isValid
+							k += 1
+						}
+					}
+				}
+				decoded += writeLen
 			}
 		} else {
 			let numGroups = (header >> 1u32) as I64
-			if pos + numGroups > end {
+			if numGroups > end - pos {
 				return .Err(DataFrameError.ParquetError("truncated bit-packed run"))
 			}
 			var g: I64 = 0
-			for g < numGroups {
-				let byteVal = data[pos + g]
+			for g < numGroups && decoded < count {
+				let byteVal = dataSlice[pos + g]
 				var bit: U8 = 0u8
 				for bit < 8u8 && decoded < count {
 					dest.Push(((byteVal >> bit) & 1u8) != 0u8)

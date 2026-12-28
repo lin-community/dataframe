@@ -359,3 +359,132 @@ fun TestParquetBudgetExactBoundaryAndCorruptedDictionaryRejected(t: ^testing.Tes
 		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
 	}
 }
+
+@Test
+fun TestSnappyRleCsvBoundaryLengthsAndOverlaps(t: ^testing.Test) {
+	// 1. Snappy exact boundary lengths: 0, 1, 7, 8, 15, 16, 17, 63, 64, 65, 255, 256
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17, 63, 64, 65, 255, 256]
+	for len in lengths {
+		let src = List[U8].WithCapacity(len)
+		var i: I64 = 0
+		for i < len {
+			src.Push((i * 37 + 13 & 0xFF) as U8)
+			i += 1
+		}
+		let comp = SnappyCompress(src)
+		let dec = match SnappyDecompress(comp) {
+			.Ok(b) => b
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		t.Equal(dec.Len(), len)
+		i = 0
+		for i < len {
+			t.Equal(dec[i], src[i])
+			i += 1
+		}
+	}
+
+	// 2. Snappy overlapping copies (offset=1, offset=2, offset=3, offset=4)
+	for period in [1, 2, 3, 4] {
+		let src = List[U8].WithCapacity(197)
+		var i: I64 = 0
+		for i < 197 {
+			src.Push((b'A' as I64 + i % period) as U8)
+			i += 1
+		}
+		let comp = SnappyCompress(src)
+		let dec = match SnappyDecompress(comp) {
+			.Ok(b) => b
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		t.Equal(dec.Len(), 197)
+		i = 0
+		for i < 197 {
+			t.Equal(dec[i], src[i])
+			i += 1
+		}
+	}
+
+	// 3. Snappy truncated header/literal/copy rejected cleanly
+	let tiny: List[U8] = [0x0Au8, 0x04u8, 0x41u8]
+	match SnappyDecompress(tiny) {
+		.Ok(_) => t.Assert(false)
+		.Err(_) => t.Assert(true)
+	}
+	let badCopy: List[U8] = [0x08u8, 0x00u8, 0x41u8, 0x01u8, 0x05u8]
+	match SnappyDecompress(badCopy) {
+		.Ok(_) => t.Assert(false)
+		.Err(_) => t.Assert(true)
+	}
+
+	// 4. RLE hybrid boundaries for bitWidths 0, 1, 3, 8, 16 and lengths 0, 1, 7, 8, 15, 16, 17
+	for bw in [1, 3, 8, 16] {
+		let mask = (1u32 << (bw as U32)) - 1u32
+		for n in [0, 1, 7, 8, 15, 16, 17] {
+			let vals = List[U32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				vals.Push(i as U32 * 3u32 & mask)
+				i += 1
+			}
+			let enc = EncodeRleHybrid(vals, bw)
+			let dec = match DecodeRleHybrid(enc, bw, n) {
+				.Ok(v) => v
+				.Err(_) => {
+					t.Assert(false)
+					return
+				}
+			}
+			t.Equal(dec.Len(), n)
+			i = 0
+			for i < n {
+				t.Equal(dec[i], vals[i])
+				i += 1
+			}
+		}
+	}
+
+	// 5. CSV quoted escapes, CRLF, BOM, embedded newlines round-trip
+	let csvIn = "﻿name,note\r\n\"alice\",\"hi \"\"world\"\"\"\r\n\"bob\",\"line1\nline2\"\r\n"
+	let df = match DataFrame.FromCsv(csvIn) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df.NumRows(), 2)
+	let noteCol = match df.Column("note") {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(noteCol.GetUtf8(0) ?? "", #"hi "world""#)
+	t.Equal(noteCol.GetUtf8(1) ?? "", "line1\nline2")
+	let csvOut = df.ToCsv()
+	let df2 = match DataFrame.FromCsv(csvOut) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(df2.NumRows(), 2)
+	let noteCol2 = match df2.Column("note") {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(noteCol2.GetUtf8(0) ?? "", #"hi "world""#)
+	t.Equal(noteCol2.GetUtf8(1) ?? "", "line1\nline2")
+}

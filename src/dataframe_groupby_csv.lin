@@ -343,10 +343,12 @@ fun FloatDelimConflict(delim: U8) -> Bool {
 }
 
 fun AppendCsvField(sb: StringBuilder, val: String, delim: U8) {
+	let n = val.Len()
+	let bs = val.Bytes()
 	var needsQuote = false
 	var i: I64 = 0
-	for i < val.Len() {
-		let b = val.ByteAt(i)
+	for i < n {
+		let b = bs[i]
 		if b == delim || b == b'"' || b == b'\n' || b == b'\r' {
 			needsQuote = true
 			break
@@ -358,58 +360,67 @@ fun AppendCsvField(sb: StringBuilder, val: String, delim: U8) {
 		return
 	}
 	sb.AppendByte(b'"')
+	var segStart: I64 = 0
 	i = 0
-	for i < val.Len() {
-		let b = val.ByteAt(i)
-		if b == b'"' {
-			sb.AppendByte(b'"')
-			sb.AppendByte(b'"')
-		} else {
-			sb.AppendByte(b)
+	for i < n {
+		if bs[i] == b'"' {
+			if i > segStart {
+				sb.Append(val.Slice(segStart, i))
+			}
+			sb.Append("\"\"")
+			segStart = i + 1
 		}
 		i += 1
+	}
+	if segStart < n {
+		sb.Append(val.Slice(segStart, n))
 	}
 	sb.AppendByte(b'"')
 }
 
 fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameError {
 	let n = input.Len()
+	let bs = input.Bytes()
 	var pos: I64 = 0
 	// Skip optional UTF-8 BOM
-	if n >= 3 && input.ByteAt(0) == 0xEFu8 && input.ByteAt(1) == 0xBBu8 && input.ByteAt(2) == 0xBFu8 {
+	if n >= 3 && bs[0] == 0xEFu8 && bs[1] == 0xBBu8 && bs[2] == 0xBFu8 {
 		pos = 3
 	}
 	let rows: List[List[String]] = []
 	for pos < n {
-		let b0 = input.ByteAt(pos)
+		let b0 = bs[pos]
 		if b0 == b'\n' {
 			pos += 1
 			continue
 		}
-		if b0 == b'\r' && pos + 1 < n && input.ByteAt(pos + 1) == b'\n' {
+		if b0 == b'\r' && n - pos > 1 && bs[pos + 1] == b'\n' {
 			pos += 2
 			continue
 		}
 		let row: List[String] = []
 		var rowDone = false
 		for !rowDone {
-			if pos < n && input.ByteAt(pos) == b'"' {
+			if pos < n && bs[pos] == b'"' {
 				pos += 1
 				let fb = StringBuilder.New()
+				var segStart = pos
 				var closed = false
 				for pos < n {
-					let ch = input.ByteAt(pos)
+					let ch = bs[pos]
 					if ch == b'"' {
+						if pos > segStart {
+							fb.Append(input.Slice(segStart, pos))
+						}
 						pos += 1
-						if pos < n && input.ByteAt(pos) == b'"' {
+						if pos < n && bs[pos] == b'"' {
 							fb.AppendByte(b'"')
 							pos += 1
+							segStart = pos
 						} else {
 							closed = true
 							break
 						}
 					} else {
-						fb.AppendByte(ch)
 						pos += 1
 					}
 				}
@@ -419,15 +430,15 @@ fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameErro
 				row.Push(fb.Build())
 				if pos >= n {
 					rowDone = true
-				} else if input.ByteAt(pos) == delim {
+				} else if bs[pos] == delim {
 					pos += 1
-				} else if input.ByteAt(pos) == b'\n' {
+				} else if bs[pos] == b'\n' {
 					pos += 1
 					rowDone = true
-				} else if input.ByteAt(pos) == b'\r' && pos + 1 < n && input.ByteAt(pos + 1) == b'\n' {
+				} else if bs[pos] == b'\r' && n - pos > 1 && bs[pos + 1] == b'\n' {
 					pos += 2
 					rowDone = true
-				} else if input.ByteAt(pos) == b'\r' {
+				} else if bs[pos] == b'\r' {
 					pos += 1
 					rowDone = true
 				} else {
@@ -436,7 +447,7 @@ fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameErro
 			} else {
 				let start = pos
 				for pos < n {
-					let ch = input.ByteAt(pos)
+					let ch = bs[pos]
 					if ch == delim || ch == b'\n' || ch == b'\r' {
 						break
 					}
@@ -445,12 +456,12 @@ fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameErro
 				row.Push(input.Slice(start, pos))
 				if pos >= n {
 					rowDone = true
-				} else if input.ByteAt(pos) == delim {
+				} else if bs[pos] == delim {
 					pos += 1
-				} else if input.ByteAt(pos) == b'\n' {
+				} else if bs[pos] == b'\n' {
 					pos += 1
 					rowDone = true
-				} else if input.ByteAt(pos) == b'\r' && pos + 1 < n && input.ByteAt(pos + 1) == b'\n' {
+				} else if bs[pos] == b'\r' && n - pos > 1 && bs[pos + 1] == b'\n' {
 					pos += 2
 					rowDone = true
 				} else {

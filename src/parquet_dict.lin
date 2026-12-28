@@ -415,7 +415,7 @@ fun DecodeDictionaryPage(
 		if isUtf8 {
 			dict.utf8Vals.Reserve(numValues)
 			for i < numValues {
-				if pos + 4 > endPos {
+				if endPos - pos < 4 {
 					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
 				}
 				let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
@@ -423,7 +423,7 @@ fun DecodeDictionaryPage(
 					.None => return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
 				}
 				pos += 4
-				if blen < 0 || pos + blen > endPos {
+				if blen < 0 || blen > endPos - pos {
 					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary payload"))
 				}
 				dict.utf8Vals.Push(String.FromBytes(pageBytes.AsSlice()[pos..pos + blen]))
@@ -433,7 +433,7 @@ fun DecodeDictionaryPage(
 		} else {
 			dict.binaryVals.Reserve(numValues)
 			for i < numValues {
-				if pos + 4 > endPos {
+				if endPos - pos < 4 {
 					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
 				}
 				let blen = match bits.ReadU32LE(pageBytes.AsSlice(), pos) {
@@ -441,7 +441,7 @@ fun DecodeDictionaryPage(
 					.None => return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary length"))
 				}
 				pos += 4
-				if blen < 0 || pos + blen > endPos {
+				if blen < 0 || blen > endPos - pos {
 					return .Err(DataFrameError.ParquetError("truncated BYTE_ARRAY dictionary payload"))
 				}
 				let bytes = List[U8].WithCapacity(blen)
@@ -529,6 +529,7 @@ fun DecodeDictIndicesIntoBuilder(
 	}
 	let indices = try DecodeRleHybridRange(pageBytes, startPos + 1, endPos, bitWidth, nonNull)
 	let dictLen = dict.numValues
+	let allValid = nonNull == count
 
 	var idxPos: I64 = 0
 	i = 0
@@ -537,40 +538,63 @@ fun DecodeDictIndicesIntoBuilder(
 			let out = dest.int64Data
 			out.Reserve(count)
 			let vals = dict.int64Vals
-			for i < count {
-				if !valid[validStart + i] {
-					out.Push(0)
-				} else {
-					let di = indices[idxPos] as I64
-					idxPos += 1
+			if allValid {
+				for i < count {
+					let di = indices[i] as I64
 					if di < 0 || di >= dictLen {
 						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
 					}
 					out.Push(vals[di])
+					i += 1
 				}
-				i += 1
+			} else {
+				for i < count {
+					if !valid[validStart + i] {
+						out.Push(0)
+					} else {
+						let di = indices[idxPos] as I64
+						idxPos += 1
+						if di < 0 || di >= dictLen {
+							return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+						}
+						out.Push(vals[di])
+					}
+					i += 1
+				}
 			}
 		}
 		.Float64 => {
 			let out = dest.float64Data
 			out.Reserve(count)
 			let vals = dict.float64Vals
-			for i < count {
-				if !valid[validStart + i] {
-					out.Push(0.0)
-				} else {
-					let di = indices[idxPos] as I64
-					idxPos += 1
+			if allValid {
+				for i < count {
+					let di = indices[i] as I64
 					if di < 0 || di >= dictLen {
 						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
 					}
 					out.Push(vals[di])
+					i += 1
 				}
-				i += 1
+			} else {
+				for i < count {
+					if !valid[validStart + i] {
+						out.Push(0.0)
+					} else {
+						let di = indices[idxPos] as I64
+						idxPos += 1
+						if di < 0 || di >= dictLen {
+							return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+						}
+						out.Push(vals[di])
+					}
+					i += 1
+				}
 			}
 		}
 		.Bool => {
 			let out = dest.boolData
+			out.Reserve(count)
 			let vals = dict.boolVals
 			for i < count {
 				if !valid[validStart + i] {
@@ -590,22 +614,34 @@ fun DecodeDictIndicesIntoBuilder(
 			let out = dest.utf8Data
 			out.Reserve(count)
 			let vals = dict.utf8Vals
-			for i < count {
-				if !valid[validStart + i] {
-					out.Push("")
-				} else {
-					let di = indices[idxPos] as I64
-					idxPos += 1
+			if allValid {
+				for i < count {
+					let di = indices[i] as I64
 					if di < 0 || di >= dictLen {
 						return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
 					}
 					out.Push(vals[di])
+					i += 1
 				}
-				i += 1
+			} else {
+				for i < count {
+					if !valid[validStart + i] {
+						out.Push("")
+					} else {
+						let di = indices[idxPos] as I64
+						idxPos += 1
+						if di < 0 || di >= dictLen {
+							return .Err(DataFrameError.ParquetError("dictionary index out of bounds"))
+						}
+						out.Push(vals[di])
+					}
+					i += 1
+				}
 			}
 		}
 		.Binary => {
 			let out = dest.binaryData
+			out.Reserve(count)
 			let vals = dict.binaryVals
 			for i < count {
 				if !valid[validStart + i] {

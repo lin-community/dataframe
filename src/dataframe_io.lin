@@ -99,11 +99,18 @@ def DataFrame {
 	/// Serializes this `DataFrame` to CSV according to `opts`.
 
 	pub fun ToCsvWith(self, opts: CsvOptions) -> String {
-		let sb = StringBuilder.New()
+		let ncols = self.columns.Len()
+		let nrows = self.numRows
+		let estCap = if nrows > 0 && ncols > 0 {
+			nrows * ncols * 8 + ncols * 8
+		} else {
+			64
+		}
+		let sb = StringBuilder.WithCapacity(estCap)
 		let delim = opts.delimiter
 		if opts.hasHeader {
 			var c: I64 = 0
-			for c < self.columns.Len() {
+			for c < ncols {
 				if c > 0 {
 					sb.AppendByte(delim)
 				}
@@ -112,20 +119,22 @@ def DataFrame {
 			}
 			sb.Append("\n")
 		}
-		// Direct typed access via raw views avoids duplicate bounds/null checks and Binary clones.
+		// Pre-fetch raw column slices once outside the row loop to eliminate per-cell defensive copies.
 		let intDelimConflict = delim == b'-' || (delim >= b'0' && delim <= b'9')
+		let floatConflict = FloatDelimConflict(delim)
+		let cols = self.columns
 		var r: I64 = 0
-		for r < self.numRows {
+		for r < nrows {
 			var c: I64 = 0
-			for c < self.columns.Len() {
+			for c < ncols {
 				if c > 0 {
 					sb.AppendByte(delim)
 				}
-				let col = self.columns[c]
+				let col = cols[c]
 				if col.validity[r] {
 					match col.dtype {
 						.Int64 => {
-							let v = col.RawInt64View()[r]
+							let v = col.int64Data[r]
 							if intDelimConflict {
 								let tmp = StringBuilder.New()
 								tmp.AppendI64(v)
@@ -135,8 +144,8 @@ def DataFrame {
 							}
 						}
 						.Float64 => {
-							let v = col.RawFloat64View()[r]
-							if FloatDelimConflict(delim) {
+							let v = col.float64Data[r]
+							if floatConflict {
 								AppendCsvField(sb, FormatF64Clean(v), delim)
 							} else if IsF64NaN(v) {
 								sb.Append("NaN")
@@ -146,17 +155,9 @@ def DataFrame {
 								sb.AppendF64(v)
 							}
 						}
-						.Bool => AppendCsvField(
-							sb,
-							if col.RawBoolView()[r] {
-								"true"
-							} else {
-								"false"
-							},
-							delim,
-						)
-						.Utf8 => AppendCsvField(sb, col.RawUtf8View()[r], delim)
-						.Binary => AppendCsvField(sb, Base64Encode(col.RawBinaryView()[r]), delim)
+						.Bool => AppendCsvField(sb, if col.boolData[r] { "true" } else { "false" }, delim)
+						.Utf8 => AppendCsvField(sb, col.utf8Data[r], delim)
+						.Binary => AppendCsvField(sb, Base64Encode(col.binaryData[r]), delim)
 					}
 				}
 				c += 1
