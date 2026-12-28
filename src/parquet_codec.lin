@@ -29,7 +29,14 @@ fun CopySliceToList(src: List[U8], start: I64, length: I64) -> List[U8] {
 
 /// Decompresses a Parquet page payload slice `data[start .. start + compSize]` with a strict
 /// pre-allocation and incremental output cap `maxBytes`, verifying the decoded length equals `uncompSize`.
-pub fun ParquetDecompressPageRange(codec: ParquetCompression, data: List[U8], start: I64, compSize: I64, uncompSize: I64, maxBytes: I64) -> List[U8] ! DataFrameError {
+pub fun ParquetDecompressPageRange(
+	codec: ParquetCompression,
+	data: List[U8],
+	start: I64,
+	compSize: I64,
+	uncompSize: I64,
+	maxBytes: I64,
+) -> List[U8] ! DataFrameError {
 	if compSize < 0 || uncompSize < 0 || start < 0 || start + compSize > data.Len() {
 		return .Err(DataFrameError.ParquetError("Parquet page range out of bounds"))
 	}

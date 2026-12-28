@@ -26,52 +26,72 @@ pub struct ParquetStatistics {
 
 def ParquetStatistics {
 	pub fun MinInt64(self) -> ?I64 {
-		if !self.hasMinValue { return .None }
+		if !self.hasMinValue {
+			return .None
+		}
 		DecodeStatInt64(self.minValue)
 	}
 
 	pub fun MaxInt64(self) -> ?I64 {
-		if !self.hasMaxValue { return .None }
+		if !self.hasMaxValue {
+			return .None
+		}
 		DecodeStatInt64(self.maxValue)
 	}
 
 	pub fun MinFloat64(self) -> ?F64 {
-		if !self.hasMinValue { return .None }
+		if !self.hasMinValue {
+			return .None
+		}
 		DecodeStatFloat64(self.minValue)
 	}
 
 	pub fun MaxFloat64(self) -> ?F64 {
-		if !self.hasMaxValue { return .None }
+		if !self.hasMaxValue {
+			return .None
+		}
 		DecodeStatFloat64(self.maxValue)
 	}
 
 	pub fun MinBool(self) -> ?Bool {
-		if !self.hasMinValue || self.minValue.Len() != 1 { return .None }
+		if !self.hasMinValue || self.minValue.Len() != 1 {
+			return .None
+		}
 		.Some(self.minValue[0] != 0u8)
 	}
 
 	pub fun MaxBool(self) -> ?Bool {
-		if !self.hasMaxValue || self.maxValue.Len() != 1 { return .None }
+		if !self.hasMaxValue || self.maxValue.Len() != 1 {
+			return .None
+		}
 		.Some(self.maxValue[0] != 0u8)
 	}
 
 	pub fun MinUtf8(self) -> ?String {
-		if !self.hasMinValue { return .None }
+		if !self.hasMinValue {
+			return .None
+		}
 		.Some(String.FromBytes(self.minValue.AsSlice()))
 	}
 
 	pub fun MaxUtf8(self) -> ?String {
-		if !self.hasMaxValue { return .None }
+		if !self.hasMaxValue {
+			return .None
+		}
 		.Some(String.FromBytes(self.maxValue.AsSlice()))
 	}
 
 	pub fun MinBinary(self) -> ?List[U8] {
-		if !self.hasMinValue { return .None }
+		if !self.hasMinValue {
+			return .None
+		}
 		.Some(CloneBytes(self.minValue))
 	}
 
 	pub fun MaxBinary(self) -> ?List[U8] {
-		if !self.hasMaxValue { return .None }
+		if !self.hasMaxValue {
+			return .None
+		}
 		.Some(CloneBytes(self.maxValue))
 	}
 }
@@ -108,7 +128,9 @@ fun ReadParquetStatistics(var r: ThriftReader) -> ParquetStatistics ! DataFrameE
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_BINARY { // legacy Statistics.max
 				legacyMax = try r.ReadBinary()

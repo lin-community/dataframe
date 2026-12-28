@@ -25,12 +25,24 @@ def ParquetCompression {
 	}
 
 	pub fun FromThriftCode(code: I32) -> ParquetCompression ! DataFrameError {
-		if code == 0 as I32 { return .Ok(.Uncompressed) }
-		if code == 1 as I32 { return .Ok(.Snappy) }
-		if code == 2 as I32 { return .Ok(.Gzip) }
-		if code == 5 as I32 { return .Ok(.Lz4) }
-		if code == 6 as I32 { return .Ok(.Zstd) }
-		if code == 7 as I32 { return .Ok(.Lz4Raw) }
+		if code == 0 as I32 {
+			return .Ok(.Uncompressed)
+		}
+		if code == 1 as I32 {
+			return .Ok(.Snappy)
+		}
+		if code == 2 as I32 {
+			return .Ok(.Gzip)
+		}
+		if code == 5 as I32 {
+			return .Ok(.Lz4)
+		}
+		if code == 6 as I32 {
+			return .Ok(.Zstd)
+		}
+		if code == 7 as I32 {
+			return .Ok(.Lz4Raw)
+		}
 		.Err(DataFrameError.ParquetError("unsupported Parquet compression codec"))
 	}
 }
@@ -273,22 +285,24 @@ pub struct ParquetPageHeader {
 // --- Pure-Lin Snappy Raw Block Codec ---
 
 fun SnappyEmitLiteral(out: List[U8], src: List[U8], start: I64, length: I64) {
-	if length <= 0 { return }
+	if length <= 0 {
+		return
+	}
 	let n = length - 1
 	if n < 60 {
-		out.Push(n as U8 << 2u8)
+		out.Push((n as U8) << 2u8)
 	} else if n < 256 {
 		out.Push(60u8 << 2u8)
 		out.Push((n & 0xFF) as U8)
 	} else if n < 65536 {
 		out.Push(61u8 << 2u8)
 		out.Push((n & 0xFF) as U8)
-		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
 	} else if n < 16777216 {
 		out.Push(62u8 << 2u8)
 		out.Push((n & 0xFF) as U8)
-		out.Push((n >> 8 & 0xFF) as U8)
-		out.Push((n >> 16 & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push(((n >> 16) & 0xFF) as U8)
 	} else {
 		out.Push(63u8 << 2u8)
 		AppendLeU32(out, n as U32)
@@ -300,18 +314,18 @@ fun SnappyEmitCopy(out: List[U8], offset: I64, length: I64) {
 	var rem = length
 	for rem > 0 {
 		if rem >= 4 && rem <= 11 && offset < 2048 {
-			let tag = ((offset >> 8 & 0x07) << 5 | (rem - 4 & 0x07) << 2 | 1) as U8
+			let tag = ((((offset >> 8) & 0x07) << 5) | ((rem - 4 & 0x07) << 2) | 1) as U8
 			out.Push(tag)
 			out.Push((offset & 0xFF) as U8)
 			rem = 0
 		} else {
 			let chunk = if rem > 64 { 64 } else { rem }
 			if offset < 65536 {
-				let tag = ((chunk - 1 & 0x3F) << 2 | 2) as U8
+				let tag = (((chunk - 1 & 0x3F) << 2) | 2) as U8
 				out.Push(tag)
 				AppendLeU16(out, offset as U16)
 			} else {
-				let tag = ((chunk - 1 & 0x3F) << 2 | 3) as U8
+				let tag = (((chunk - 1 & 0x3F) << 2) | 3) as U8
 				out.Push(tag)
 				AppendLeU32(out, offset as U32)
 			}
@@ -326,7 +340,7 @@ fun SnappyHash4(src: List[U8], pos: I64) -> I64 {
 		.Some(x) => x
 		.None => panic "SnappyHash4 hash window out of bounds"
 	}
-	let h = v * SNAPPY_HASH_MULT >> SNAPPY_HASH_SHIFT
+	let h = (v * SNAPPY_HASH_MULT) >> SNAPPY_HASH_SHIFT
 	(h & SNAPPY_HASH_MASK) as I64
 }
 
@@ -335,7 +349,9 @@ pub fun SnappyCompress(src: List[U8]) -> List[U8] {
 	let out: List[U8] = []
 	let n = src.Len()
 	AppendVarint32(out, n as U32)
-	if n == 0 { return out }
+	if n == 0 {
+		return out
+	}
 	if n < 4 {
 		SnappyEmitLiteral(out, src, 0, n)
 		return out
@@ -357,7 +373,9 @@ pub fun SnappyCompress(src: List[U8]) -> List[U8] {
 		let cand = table[h]
 		table[h] = ip
 
-		if cand >= 0 && ip - cand <= SNAPPY_MAX_MATCH_OFFSET && src[cand] == src[ip] && src[cand + 1] == src[ip + 1] && src[cand + 2] == src[ip + 2] && src[cand + 3] == src[ip + 3] {
+		if cand >= 0 && ip - cand <= SNAPPY_MAX_MATCH_OFFSET && src[cand] == src[ip] &&
+				src[cand + 1] == src[ip + 1] && src[cand + 2] == src[ip + 2] &&
+				src[cand + 3] == src[ip + 3] {
 			if ip > nextEmit {
 				SnappyEmitLiteral(out, src, nextEmit, ip - nextEmit)
 			}
@@ -395,7 +413,12 @@ fun SnappyDecompressRange(src: List[U8], start: I64, end: I64) -> List[U8] ! Dat
 	SnappyDecompressRangeWithLimit(src, start, end, MAX_SNAPPY_UNCOMPRESSED_BYTES)
 }
 
-fun SnappyDecompressRangeWithLimit(src: List[U8], start: I64, end: I64, maxUncompressedBytes: I64) -> List[U8] ! DataFrameError {
+fun SnappyDecompressRangeWithLimit(
+	src: List[U8],
+	start: I64,
+	end: I64,
+	maxUncompressedBytes: I64,
+) -> List[U8] ! DataFrameError {
 	if start < 0 || end > src.Len() || start >= end {
 		return .Err(DataFrameError.SnappyError("empty Snappy input"))
 	}
@@ -429,7 +452,7 @@ fun SnappyDecompressRangeWithLimit(src: List[U8], start: I64, end: I64, maxUncom
 				var v: I64 = 0
 				var eb: I64 = 0
 				for eb < extraBytes {
-					v = v | src[pos + eb] as I64 << eb * 8
+					v = v | ((src[pos + eb] as I64) << (eb * 8))
 					eb += 1
 				}
 				pos += extraBytes
@@ -448,8 +471,8 @@ fun SnappyDecompressRangeWithLimit(src: List[U8], start: I64, end: I64, maxUncom
 			if pos >= end {
 				return .Err(DataFrameError.SnappyError("truncated Snappy copy-1 offset"))
 			}
-			let copyLen = (tag >> 2u8 & 0x07u8) as I64 + 4
-			let offset = (tag >> 5u8 & 0x07u8) as I64 << 8 | src[pos] as I64
+			let copyLen = ((tag >> 2u8) & 0x07u8) as I64 + 4
+			let offset = ((((tag >> 5u8) & 0x07u8) as I64) << 8) | (src[pos] as I64)
 			pos += 1
 			if offset <= 0 || offset > out.Len() {
 				return .Err(DataFrameError.SnappyError("invalid Snappy copy-1 offset"))

@@ -7,7 +7,9 @@ def DataFrame {
 	/// Creates a `DataFrame` from a list of named `Series`, validating unique names and equal row counts.
 
 	pub fun New(columns: List[Series]) -> DataFrame ! DataFrameError {
-		if columns.Len() == 0 { return .Ok(DataFrame.Empty()) }
+		if columns.Len() == 0 {
+			return .Ok(DataFrame.Empty())
+		}
 		let expectedRows = columns[0].Len()
 		let colIndex: Map[String, I64] = [:]
 		let copy = List[Series].WithCapacity(columns.Len())
@@ -116,7 +118,9 @@ def DataFrame {
 	pub fun Drop(self, names: List[String]) -> DataFrame ! DataFrameError {
 		let dropSet: Map[String, Bool] = [:]
 		for name in names {
-			if !self.HasColumn(name) { return .Err(DataFrameError.ColumnNotFound(name)) }
+			if !self.HasColumn(name) {
+				return .Err(DataFrameError.ColumnNotFound(name))
+			}
 			dropSet.Set(name, true)
 		}
 		let kept = List[Series].WithCapacity(self.columns.Len())
@@ -185,8 +189,14 @@ def DataFrame {
 	/// Returns the last `n` rows.
 
 	pub fun Tail(self, n: I64) -> DataFrame {
-		if n <= 0 { return self.Slice(self.numRows, 0) }
-		let start = if n >= self.numRows { 0 } else { self.numRows - n }
+		if n <= 0 {
+			return self.Slice(self.numRows, 0)
+		}
+		let start = if n >= self.numRows {
+			0
+		} else {
+			self.numRows - n
+		}
 		self.Slice(start, self.numRows - start)
 	}
 
@@ -286,8 +296,12 @@ def DataFrame {
 		let seen: Map[String, Bool] = [:]
 		let copy = List[String].WithCapacity(keys.Len())
 		for k in keys {
-			if !self.HasColumn(k) { return .Err(DataFrameError.ColumnNotFound(k)) }
-			if seen.Has(k) { return .Err(DataFrameError.DuplicateColumn(k)) }
+			if !self.HasColumn(k) {
+				return .Err(DataFrameError.ColumnNotFound(k))
+			}
+			if seen.Has(k) {
+				return .Err(DataFrameError.DuplicateColumn(k))
+			}
 			seen.Set(k, true)
 			copy.Push(k)
 		}

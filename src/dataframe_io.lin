@@ -1,6 +1,8 @@
 def DataFrame {
 	pub fun ToTableString(self) -> String {
-		if self.columns.Len() == 0 { return "+---+\n|   |\n+---+" }
+		if self.columns.Len() == 0 {
+			return "+---+\n|   |\n+---+"
+		}
 		let ncols = self.columns.Len()
 		let widths: List[I64] = []
 		let dtypeNames: List[String] = []
@@ -111,7 +113,7 @@ def DataFrame {
 			sb.Append("\n")
 		}
 		// Direct typed access via raw views avoids duplicate bounds/null checks and Binary clones.
-		let intDelimConflict = delim == b'-' || delim >= b'0' && delim <= b'9'
+		let intDelimConflict = delim == b'-' || (delim >= b'0' && delim <= b'9')
 		var r: I64 = 0
 		for r < self.numRows {
 			var c: I64 = 0
@@ -144,7 +146,15 @@ def DataFrame {
 								sb.AppendF64(v)
 							}
 						}
-						.Bool => AppendCsvField(sb, if col.RawBoolView()[r] { "true" } else { "false" }, delim)
+						.Bool => AppendCsvField(
+							sb,
+							if col.RawBoolView()[r] {
+								"true"
+							} else {
+								"false"
+							},
+							delim,
+						)
 						.Utf8 => AppendCsvField(sb, col.RawUtf8View()[r], delim)
 						.Binary => AppendCsvField(sb, Base64Encode(col.RawBinaryView()[r]), delim)
 					}
@@ -167,7 +177,9 @@ def DataFrame {
 
 	pub fun FromCsvWith(input: String, opts: CsvOptions) -> DataFrame ! DataFrameError {
 		let rows = try ParseCsvRows(input, opts.delimiter)
-		if rows.Len() == 0 { return .Ok(DataFrame.Empty()) }
+		if rows.Len() == 0 {
+			return .Ok(DataFrame.Empty())
+		}
 		let headers: List[String] = []
 		var dataStart: I64 = 0
 		if opts.hasHeader {
@@ -203,7 +215,11 @@ def DataFrame {
 				}
 				r += 1
 			}
-			let s = if opts.inferTypes { InferColumnSeries(headers[c], rawCol) } else { BuildUtf8ColumnFromCsv(headers[c], rawCol) }
+			let s = if opts.inferTypes {
+				InferColumnSeries(headers[c], rawCol)
+			} else {
+				BuildUtf8ColumnFromCsv(headers[c], rawCol)
+			}
 			seriesList.Push(s)
 			c += 1
 		}
@@ -241,7 +257,11 @@ def DataFrame {
 								sb.AppendF64(v)
 							}
 						}
-						.Bool => sb.Append(if col.RawBoolView()[r] { "true" } else { "false" })
+						.Bool => sb.Append(if col.RawBoolView()[r] {
+							"true"
+						} else {
+							"false"
+						})
 						.Utf8 => AppendJsonString(sb, col.RawUtf8View()[r])
 						.Binary => AppendJsonString(sb, Base64Encode(col.RawBinaryView()[r]))
 					}

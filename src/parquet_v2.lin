@@ -37,7 +37,9 @@ fun ReadDataPageHeaderV2(var r: ThriftReader) -> ParquetDataPageHeaderV2 ! DataF
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 {
 				hdr.numValues = try r.ReadI32()
@@ -83,7 +85,19 @@ fun ReadDataPageHeaderV2(var r: ThriftReader) -> ParquetDataPageHeaderV2 ! DataF
 
 /// Decodes a `DATA_PAGE_V2` body (uncompressed repetition/definition levels followed by
 /// optionally compressed `PLAIN` or `RLE_DICTIONARY`/`PLAIN_DICTIONARY` values) into `builder`.
-fun DecodeDataPageV2IntoBuilder(builder: ParquetColumnBuilder, dict: ParquetDictionary, schemaElem: ParquetSchemaElement, isOptional: Bool, codec: ParquetCompression, pageHdr: ParquetPageHeader, data: List[U8], bodyStart: I64, compSize: I64, uncompSize: I64, remainingVals: I64) -> I64 ! DataFrameError {
+fun DecodeDataPageV2IntoBuilder(
+	builder: ParquetColumnBuilder,
+	dict: ParquetDictionary,
+	schemaElem: ParquetSchemaElement,
+	isOptional: Bool,
+	codec: ParquetCompression,
+	pageHdr: ParquetPageHeader,
+	data: List[U8],
+	bodyStart: I64,
+	compSize: I64,
+	uncompSize: I64,
+	remainingVals: I64,
+) -> I64 ! DataFrameError {
 	if !pageHdr.hasDataPageHeaderV2 {
 		return .Err(DataFrameError.ParquetError("DATA_PAGE_V2 missing DataPageHeaderV2"))
 	}
@@ -141,7 +155,8 @@ fun DecodeDataPageV2IntoBuilder(builder: ParquetColumnBuilder, dict: ParquetDict
 	var valBuf = data
 	var valStart = defEnd
 	var valEnd = defEnd + valCompSize
-	let needDecompress = dph2.isCompressed && (match codec {
+	let needDecompress = dph2.isCompressed &&
+		(match codec {
 		.Uncompressed => false
 		_ => true
 	})

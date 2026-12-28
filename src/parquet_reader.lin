@@ -25,7 +25,9 @@ pub fun ReadParquetMetaData(data: List[U8]) -> ParquetFileMetaData ! DataFrameEr
 }
 
 fun DataTypeFromSchema(elem: ParquetSchemaElement) -> DataType ! DataFrameError {
-	if elem.physType == PQ_TYPE_BOOLEAN { return .Ok(.Bool) }
+	if elem.physType == PQ_TYPE_BOOLEAN {
+		return .Ok(.Bool)
+	}
 	if elem.physType == PQ_TYPE_INT32 || elem.physType == PQ_TYPE_INT64 {
 		return .Ok(.Int64)
 	}
@@ -33,7 +35,7 @@ fun DataTypeFromSchema(elem: ParquetSchemaElement) -> DataType ! DataFrameError 
 		return .Ok(.Float64)
 	}
 	if elem.physType == PQ_TYPE_BYTE_ARRAY {
-		if elem.isLogicalString || elem.hasConvertedType && elem.convertedType == PQ_CONVERTED_UTF8 {
+		if elem.isLogicalString || (elem.hasConvertedType && elem.convertedType == PQ_CONVERTED_UTF8) {
 			return .Ok(.Utf8)
 		}
 		return .Ok(.Binary)
@@ -137,7 +139,9 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 	} else {
 		let seenSel: Map[String, Bool] = [:]
 		for cname in opts.columns {
-			if seenSel.Has(cname) { return .Err(DataFrameError.DuplicateColumn(cname)) }
+			if seenSel.Has(cname) {
+				return .Err(DataFrameError.DuplicateColumn(cname))
+			}
 			match leafIndexByName.Get(cname) {
 				.Some(leafIdx) => {
 					seenSel.Set(cname, true)
@@ -219,8 +223,17 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 			}
 
 			if targetVals > 0 {
-				let startOffset = if cm.hasDictionaryPageOffset && cm.dictionaryPageOffset >= 4 && cm.dictionaryPageOffset < cm.dataPageOffset { cm.dictionaryPageOffset } else { cm.dataPageOffset }
-				let chunkStart = if chunk.fileOffset >= 4 && chunk.fileOffset <= startOffset { chunk.fileOffset } else { startOffset }
+				let startOffset = if cm.hasDictionaryPageOffset && cm.dictionaryPageOffset >= 4 &&
+						cm.dictionaryPageOffset < cm.dataPageOffset {
+					cm.dictionaryPageOffset
+				} else {
+					cm.dataPageOffset
+				}
+				let chunkStart = if chunk.fileOffset >= 4 && chunk.fileOffset <= startOffset {
+					chunk.fileOffset
+				} else {
+					startOffset
+				}
 				var chunkEnd = dataEndLimit
 				if cm.totalCompressedSize > 0 {
 					if chunkStart > dataEndLimit || cm.totalCompressedSize > dataEndLimit - chunkStart {
@@ -273,13 +286,27 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 								}
 							}
 							_ => {
-								let decomp = try ParquetDecompressPageRange(codec, data, bodyStart, compSize, uncompSize, uncompSize)
+								let decomp = try ParquetDecompressPageRange(
+									codec,
+									data,
+									bodyStart,
+									compSize,
+									uncompSize,
+									uncompSize,
+								)
 								dictBuf = decomp
 								dictStart = 0
 								dictEnd = decomp.Len()
 							}
 						}
-						dict = try DecodeDictionaryPage(dictBuf, dictStart, dictEnd, schemaElem.physType, builder.dtype, dh.numValues as I64)
+						dict = try DecodeDictionaryPage(
+							dictBuf,
+							dictStart,
+							dictEnd,
+							schemaElem.physType,
+							builder.dtype,
+							dh.numValues as I64,
+						)
 						pagePos = bodyStart + compSize
 						continue
 					}
@@ -316,7 +343,14 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 								}
 							}
 							_ => {
-								let decomp = try ParquetDecompressPageRange(codec, data, bodyStart, compSize, uncompSize, uncompSize)
+								let decomp = try ParquetDecompressPageRange(
+									codec,
+									data,
+									bodyStart,
+									compSize,
+									uncompSize,
+									uncompSize,
+								)
 								pageBuf = decomp
 								pageStart = 0
 								pageEnd = decomp.Len()
@@ -339,7 +373,13 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 							if defByteLen < 0 || pageStart + 4 + defByteLen > pageEnd {
 								return .Err(DataFrameError.ParquetError("definition level length exceeds page bounds"))
 							}
-							try DecodeRleHybridBoolRangeInto(builder.validity, pageBuf, pageStart + 4, pageStart + 4 + defByteLen, pageNumValues)
+							try DecodeRleHybridBoolRangeInto(
+								builder.validity,
+								pageBuf,
+								pageStart + 4,
+								pageStart + 4 + defByteLen,
+								pageNumValues,
+							)
 							valOffset = pageStart + 4 + defByteLen
 						} else {
 							var vi: I64 = 0
@@ -350,9 +390,25 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 						}
 
 						if isPlain {
-							try DecodePlainValuesIntoBuilder(builder, pageBuf, valOffset, pageEnd, schemaElem.physType, validStart, pageNumValues)
+							try DecodePlainValuesIntoBuilder(
+								builder,
+								pageBuf,
+								valOffset,
+								pageEnd,
+								schemaElem.physType,
+								validStart,
+								pageNumValues,
+							)
 						} else {
-							try DecodeDictIndicesIntoBuilder(builder, dict, pageBuf, valOffset, pageEnd, validStart, pageNumValues)
+							try DecodeDictIndicesIntoBuilder(
+								builder,
+								dict,
+								pageBuf,
+								valOffset,
+								pageEnd,
+								validStart,
+								pageNumValues,
+							)
 						}
 
 						valuesRead += pageNumValues
@@ -365,7 +421,19 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 							return .Err(DataFrameError.ParquetError("Parquet row group decompressed pages exceed maxRowGroupBytes limit"))
 						}
 						rgDecodedBytes += uncompSize
-						let decodedVals = try DecodeDataPageV2IntoBuilder(builder, dict, schemaElem, isOptional, codec, pageHdr, data, bodyStart, compSize, uncompSize, targetVals - valuesRead)
+						let decodedVals = try DecodeDataPageV2IntoBuilder(
+							builder,
+							dict,
+							schemaElem,
+							isOptional,
+							codec,
+							pageHdr,
+							data,
+							bodyStart,
+							compSize,
+							uncompSize,
+							targetVals - valuesRead,
+						)
 						valuesRead += decodedVals
 						pagePos = bodyStart + compSize
 						continue

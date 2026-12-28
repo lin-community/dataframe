@@ -114,7 +114,9 @@ fun TrimAscii(s: String) -> String {
 		}
 	}
 	// Fast path: avoid allocating a substring copy for already-trimmed tokens.
-	if start == 0 && end == n { return s }
+	if start == 0 && end == n {
+		return s
+	}
 	s.Slice(start, end)
 }
 
@@ -123,7 +125,7 @@ fun Pow10(exp: I64) -> F64 {
 	var base: F64 = 10.0
 	var res: F64 = 1.0
 	for e > 0 {
-		if e & 1 == 1 {
+		if (e & 1) == 1 {
 			res *= base
 		}
 		base *= base
@@ -135,7 +137,9 @@ fun Pow10(exp: I64) -> F64 {
 fun TryParseI64(s: String) -> ?I64 {
 	let t = TrimAscii(s)
 	let n = t.Len()
-	if n == 0 { return .None }
+	if n == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var neg = false
 	if t.ByteAt(0) == b'-' {
@@ -144,19 +148,31 @@ fun TryParseI64(s: String) -> ?I64 {
 	} else if t.ByteAt(0) == b'+' {
 		i = 1
 	}
-	if i >= n { return .None }
+	if i >= n {
+		return .None
+	}
 	var acc: U64 = 0u64
-	let limit: U64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+	let limit: U64 = if neg {
+		9223372036854775808u64
+	} else {
+		9223372036854775807u64
+	}
 	for i < n {
 		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let digit = (b - b'0') as U64
-		if acc > (limit - digit) / 10u64 { return .None }
+		if acc > (limit - digit) / 10u64 {
+			return .None
+		}
 		acc = acc * 10u64 + digit
 		i += 1
 	}
 	if neg {
-		if acc == 9223372036854775808u64 { return .Some(-9223372036854775807 - 1) }
+		if acc == 9223372036854775808u64 {
+			return .Some(-9223372036854775807 - 1)
+		}
 		return .Some(0 - acc as I64)
 	}
 	.Some(acc as I64)
@@ -165,7 +181,9 @@ fun TryParseI64(s: String) -> ?I64 {
 fun TryParseF64(s: String) -> ?F64 {
 	let t = TrimAscii(s)
 	let n = t.Len()
-	if n == 0 { return .None }
+	if n == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var neg = false
 	if t.ByteAt(0) == b'-' {
@@ -174,7 +192,9 @@ fun TryParseF64(s: String) -> ?F64 {
 	} else if t.ByteAt(0) == b'+' {
 		i = 1
 	}
-	if i >= n { return .None }
+	if i >= n {
+		return .None
+	}
 
 	var intPart: F64 = 0.0
 	var digits: I64 = 0
@@ -206,7 +226,9 @@ fun TryParseF64(s: String) -> ?F64 {
 		}
 	}
 
-	if digits == 0 { return .None }
+	if digits == 0 {
+		return .None
+	}
 
 	var expNeg = false
 	var expVal: I64 = 0
@@ -231,10 +253,14 @@ fun TryParseF64(s: String) -> ?F64 {
 				break
 			}
 		}
-		if expDigits == 0 { return .None }
+		if expDigits == 0 {
+			return .None
+		}
 	}
 
-	if i != n { return .None }
+	if i != n {
+		return .None
+	}
 
 	var val = intPart + fracPart / fracScale
 	if expVal > 0 {
@@ -261,8 +287,12 @@ fun TryParseF64(s: String) -> ?F64 {
 
 fun TryParseBool(s: String) -> ?Bool {
 	let t = TrimAscii(s)
-	if t == "true" || t == "TRUE" || t == "True" { return .Some(true) }
-	if t == "false" || t == "FALSE" || t == "False" { return .Some(false) }
+	if t == "true" || t == "TRUE" || t == "True" {
+		return .Some(true)
+	}
+	if t == "false" || t == "FALSE" || t == "False" {
+		return .Some(false)
+	}
 	.None
 }
 
@@ -283,7 +313,9 @@ fun SameDataType(a: DataType, b: DataType) -> Bool {
 // --- Single-Buffer Stable Merge Sort of Row Indices ---
 
 fun MergeSortRange(col: Series, buf: List[I64], aux: List[I64], lo: I64, hi: I64, ascending: Bool) {
-	if hi - lo <= 1 { return }
+	if hi - lo <= 1 {
+		return
+	}
 	let mid = lo + (hi - lo) / 2
 	MergeSortRange(col, buf, aux, lo, mid, ascending)
 	MergeSortRange(col, buf, aux, mid, hi, ascending)
@@ -318,8 +350,18 @@ fun MergeSortRange(col: Series, buf: List[I64], aux: List[I64], lo: I64, hi: I64
 	}
 }
 
-fun MergeSortRangeInt64(valid: List[Bool], data: List[I64], buf: List[I64], aux: List[I64], lo: I64, hi: I64, ascending: Bool) {
-	if hi - lo <= 1 { return }
+fun MergeSortRangeInt64(
+	valid: List[Bool],
+	data: List[I64],
+	buf: List[I64],
+	aux: List[I64],
+	lo: I64,
+	hi: I64,
+	ascending: Bool,
+) {
+	if hi - lo <= 1 {
+		return
+	}
 	let mid = lo + (hi - lo) / 2
 	MergeSortRangeInt64(valid, data, buf, aux, lo, mid, ascending)
 	MergeSortRangeInt64(valid, data, buf, aux, mid, hi, ascending)
@@ -372,7 +414,9 @@ fun MergeSortRangeInt64(valid: List[Bool], data: List[I64], buf: List[I64], aux:
 
 fun MergeSortIndices(col: Series, indices: List[I64], ascending: Bool) -> List[I64] {
 	let n = indices.Len()
-	if n <= 1 { return indices }
+	if n <= 1 {
+		return indices
+	}
 	let aux: List[I64] = []
 	var i: I64 = 0
 	for i < n {

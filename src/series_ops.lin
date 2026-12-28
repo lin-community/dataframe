@@ -1,13 +1,13 @@
 import core.math
-import core.mem
-import std.encoding
 
 def Series {
 	pub fun Get(self, idx: I64) -> Scalar ! DataFrameError {
 		if idx < 0 || idx >= self.Len() {
 			return .Err(DataFrameError.IndexOutOfBounds("series index out of bounds"))
 		}
-		if !self.validity[idx] { return .Ok(.Null) }
+		if !self.validity[idx] {
+			return .Ok(.Null)
+		}
 		match self.dtype {
 			.Int64 => .Ok(.Int64(self.int64Data[idx]))
 			.Float64 => .Ok(.Float64(self.float64Data[idx]))
@@ -20,7 +20,9 @@ def Series {
 	/// Returns the optional `I64` at `idx` (`.None` if null, wrong type, or out of bounds).
 
 	pub fun GetInt64(self, idx: I64) -> ?I64 {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return .None
+		}
 		match self.dtype {
 			.Int64 => .Some(self.int64Data[idx])
 			_ => .None
@@ -30,7 +32,9 @@ def Series {
 	/// Returns the optional `F64` at `idx` (also converts `Int64` if called on `Int64` series).
 
 	pub fun GetFloat64(self, idx: I64) -> ?F64 {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return .None
+		}
 		match self.dtype {
 			.Float64 => .Some(self.float64Data[idx])
 			.Int64 => .Some(self.int64Data[idx] as F64)
@@ -41,7 +45,9 @@ def Series {
 	/// Returns the optional `Bool` at `idx`.
 
 	pub fun GetBool(self, idx: I64) -> ?Bool {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return .None
+		}
 		match self.dtype {
 			.Bool => .Some(self.boolData[idx])
 			_ => .None
@@ -51,7 +57,9 @@ def Series {
 	/// Returns the optional `String` at `idx`.
 
 	pub fun GetUtf8(self, idx: I64) -> ?String {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return .None
+		}
 		match self.dtype {
 			.Utf8 => .Some(self.utf8Data[idx])
 			_ => .None
@@ -61,7 +69,9 @@ def Series {
 	/// Returns the optional `List[U8]` at `idx`.
 
 	pub fun GetBinary(self, idx: I64) -> ?List[U8] {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return .None }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return .None
+		}
 		match self.dtype {
 			.Binary => .Some(CloneBytes(self.binaryData[idx]))
 			_ => .None
@@ -71,7 +81,9 @@ def Series {
 	/// Formats row `idx` as a human-readable string (`"null"` when missing).
 
 	pub fun FormatValue(self, idx: I64) -> String {
-		if idx < 0 || idx >= self.Len() || !self.validity[idx] { return "null" }
+		if idx < 0 || idx >= self.Len() || !self.validity[idx] {
+			return "null"
+		}
 		match self.dtype {
 			.Int64 => {
 				let sb = StringBuilder.New()
@@ -352,9 +364,15 @@ def Series {
 	pub fun CompareRows(self, i: I64, j: I64, ascending: Bool) -> I64 {
 		let nullI = !self.validity[i]
 		let nullJ = !self.validity[j]
-		if nullI && nullJ { return 0 }
-		if nullI { return 1 }
-		if nullJ { return -1 }
+		if nullI && nullJ {
+			return 0
+		}
+		if nullI {
+			return 1
+		}
+		if nullJ {
+			return -1
+		}
 
 		var cmp: I64 = 0
 		match self.dtype {
@@ -408,11 +426,7 @@ def Series {
 				cmp = CompareBytes(self.binaryData[i], self.binaryData[j])
 			}
 		}
-		if ascending {
-			cmp
-		} else {
-			0 - cmp
-		}
+		if ascending { cmp } else { 0 - cmp }
 	}
 
 	/// Computes the sum of non-null numeric entries as `F64`, or `.None` if non-numeric or all null.
@@ -473,7 +487,9 @@ def Series {
 					}
 					_ => return .None
 				}
-				if cnt <= 1 { return .Some(0.0) }
+				if cnt <= 1 {
+					return .Some(0.0)
+				}
 				.Some(math.Sqrt(sumSq / (cnt - 1) as F64))
 			}
 		}

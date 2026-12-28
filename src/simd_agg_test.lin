@@ -53,7 +53,7 @@ fun MakeLcgF64(n: I64, seedStart: U64) -> List[F64] {
 	var i: I64 = 0
 	for i < n {
 		state = state * 6364136223846793005u64 + 1442695040888963407u64
-		let raw = (state >> 16u64 & 0xFFFFu64) as I64
+		let raw = ((state >> 16u64) & 0xFFFFu64) as I64
 		let centered = (raw - 32768) as F64 * 0.125
 		out.Push(centered)
 		i += 1
@@ -67,7 +67,7 @@ fun MakeLcgI64(n: I64, seedStart: U64) -> List[I64] {
 	var i: I64 = 0
 	for i < n {
 		state = state * 6364136223846793005u64 + 1442695040888963407u64
-		let v = (state >> 20u64 & 0x3FFFFFFFu64) as I64 - 536870912
+		let v = ((state >> 20u64) & 0x3FFFFFFFu64) as I64 - 536870912
 		out.Push(v)
 		i += 1
 	}
@@ -142,7 +142,9 @@ fun TestSimdDiffI64AllLengths0To80(t: ^testing.Test) {
 
 @Test
 fun TestSimdDiffLargeUnalignedLengths(t: ^testing.Test) {
-	let lengths: List[I64] = [127, 128, 129, 255, 256, 257, 1000, 1001, 1003, 1007, 4095, 4096, 4097, 4099, 10007]
+	let lengths: List[I64] = [
+		127, 128, 129, 255, 256, 257, 1000, 1001, 1003, 1007, 4095, 4096, 4097, 4099, 10007,
+	]
 	for len in lengths {
 		let fv = MakeLcgF64(len, 0xCAFEBABE0001u64 + len as U64)
 		let iv = MakeLcgI64(len, 0xDEADBEEF0002u64 + len as U64)

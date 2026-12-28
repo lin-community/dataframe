@@ -1,7 +1,3 @@
-import core.math
-import core.mem
-import std.encoding
-
 def Series {
 	/// Creates an empty `Series` with the given `name` and `dtype`.
 	pub fun Empty(name: String, dtype: DataType) -> Series {
@@ -454,7 +450,9 @@ def Series {
 	/// Returns `true` if row `idx` is null (or out of range).
 
 	pub fun IsNull(self, idx: I64) -> Bool {
-		if idx < 0 || idx >= self.validity.Len() { return true }
+		if idx < 0 || idx >= self.validity.Len() {
+			return true
+		}
 		!self.validity[idx]
 	}
 

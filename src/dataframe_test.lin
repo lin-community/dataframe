@@ -73,7 +73,12 @@ fun TestSeriesNullableTypesAndStats(t: ^testing.Test) {
 
 @Test
 fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
-	let df = match DataFrame.New([Series.FromUtf8("name", ["alice", "bob", "charlie", "diana", "eve"]), Series.FromOptInt64("age", [.Some(30), .None, .Some(25), .Some(40), .Some(25)]), Series.FromOptFloat64("score", [.Some(88.5), .Some(92.0), .None, .Some(75.0), .Some(95.5)]), Series.FromBool("active", [true, false, true, true, false])]) {
+	let df = match DataFrame.New([
+		Series.FromUtf8("name", ["alice", "bob", "charlie", "diana", "eve"]),
+		Series.FromOptInt64("age", [.Some(30), .None, .Some(25), .Some(40), .Some(25)]),
+		Series.FromOptFloat64("score", [.Some(88.5), .Some(92.0), .None, .Some(75.0), .Some(95.5)]),
+		Series.FromBool("active", [true, false, true, true, false]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -235,7 +240,10 @@ fun TestDataFrameOperationsFilterSortDescribeAndTable(t: ^testing.Test) {
 
 @Test
 fun TestGroupByAggAndJoins(t: ^testing.Test) {
-	let sales = match DataFrame.New([Series.FromUtf8("dept", ["eng", "sales", "eng", "sales", "eng"]), Series.FromOptFloat64("amount", [.Some(100.0), .Some(50.0), .Some(200.0), .None, .Some(150.0)])]) {
+	let sales = match DataFrame.New([
+		Series.FromUtf8("dept", ["eng", "sales", "eng", "sales", "eng"]),
+		Series.FromOptFloat64("amount", [.Some(100.0), .Some(50.0), .Some(200.0), .None, .Some(150.0)]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -251,7 +259,10 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 		}
 	}
 
-	let agg = match gb.Agg([AggSpec.Count("amount", "n"), AggSpec.Sum("amount", "total"), AggSpec.Mean("amount", "avg"), AggSpec.Min("amount", "lo"), AggSpec.Max("amount", "hi")]) {
+	let agg = match gb.Agg([
+		AggSpec.Count("amount", "n"), AggSpec.Sum("amount", "total"), AggSpec.Mean("amount", "avg"),
+		AggSpec.Min("amount", "lo"), AggSpec.Max("amount", "hi"),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -316,14 +327,21 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 	}
 
 	// InnerJoin & LeftJoin with null keys and duplicate right names
-	let left = match DataFrame.New([Series.FromOptInt64("id", [.Some(1), .Some(2), .Some(3), .None]), Series.FromUtf8("name", ["a", "b", "c", "nullkey"])]) {
+	let left = match DataFrame.New([
+		Series.FromOptInt64("id", [.Some(1), .Some(2), .Some(3), .None]),
+		Series.FromUtf8("name", ["a", "b", "c", "nullkey"]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
 			return
 		}
 	}
-	let right = match DataFrame.New([Series.FromOptInt64("id", [.Some(2), .Some(3), .Some(4), .None]), Series.FromUtf8("name", ["rb", "rc", "rd", "rnull"]), Series.FromInt64("score", [20, 30, 40, 99])]) {
+	let right = match DataFrame.New([
+		Series.FromOptInt64("id", [.Some(2), .Some(3), .Some(4), .None]),
+		Series.FromUtf8("name", ["rb", "rc", "rd", "rnull"]),
+		Series.FromInt64("score", [20, 30, 40, 99]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -371,7 +389,13 @@ fun TestGroupByAggAndJoins(t: ^testing.Test) {
 
 @Test
 fun TestCsvAndNdjsonRoundTrip(t: ^testing.Test) {
-	let csvText = "id,name,ratio,flag\n1,\"Smith, Alice\",1.25,true\n2,\"Bob \"\"B\"\"\",,false\n,Charlie,-3.5,true\n"
+	let csvText = #"""
+		id,name,ratio,flag
+		1,"Smith, Alice",1.25,true
+		2,"Bob ""B""",,false
+		,Charlie,-3.5,true
+
+		"""#
 	let df = match DataFrame.FromCsv(csvText) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -393,7 +417,7 @@ fun TestCsvAndNdjsonRoundTrip(t: ^testing.Test) {
 		.Ok(c) => {
 			t.Equal(c.dtype.ToString(), "utf8")
 			t.Equal(c.FormatValue(0), "Smith, Alice")
-			t.Equal(c.FormatValue(1), "Bob \"B\"")
+			t.Equal(c.FormatValue(1), #"Bob "B""#)
 		}
 		.Err(_) => t.Assert(false)
 	}
@@ -428,12 +452,17 @@ fun TestCsvAndNdjsonRoundTrip(t: ^testing.Test) {
 	}
 	t.Equal(df2.NumRows(), 3)
 	match df2.Column("name") {
-		.Ok(c) => t.Equal(c.FormatValue(1), "Bob \"B\"")
+		.Ok(c) => t.Equal(c.FormatValue(1), #"Bob "B""#)
 		.Err(_) => t.Assert(false)
 	}
 
 	// NDJSON round-trip (including int+float promotion and missing keys)
-	let ndjson = "{\"id\":1,\"score\":10,\"tag\":\"hi\\nworld\",\"ok\":true}\n{\"id\":2,\"score\":2.5,\"ok\":false}\n{\"id\":null,\"score\":null,\"tag\":\"end\"}\n"
+	let ndjson = #"""
+		{"id":1,"score":10,"tag":"hi\nworld","ok":true}
+		{"id":2,"score":2.5,"ok":false}
+		{"id":null,"score":null,"tag":"end"}
+
+		"""#
 	let jdf = match DataFrame.FromJsonLines(ndjson) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -542,7 +571,9 @@ fun TestThriftCompactProtocolVectors(t: ^testing.Test) {
 				return
 			}
 		}
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		if fh.fieldId == 1 as I16 {
 			gotB1 = fh.fieldType == THRIFT_BOOL_TRUE
 		} else if fh.fieldId == 2 as I16 {
@@ -577,7 +608,9 @@ fun TestThriftCompactProtocolVectors(t: ^testing.Test) {
 						return
 					}
 				}
-				if nfh.stop { break }
+				if nfh.stop {
+					break
+				}
 				if nfh.fieldId == 1 as I16 {
 					gotNested = match r.ReadI32() {
 						.Ok(v) => v
@@ -632,7 +665,10 @@ fun TestThriftCompactProtocolVectors(t: ^testing.Test) {
 @Test
 fun TestRleBitPackingHybridVectors(t: ^testing.Test) {
 	// 1-bit definition levels: mixed alternating + long RLE runs
-	let defs: List[U32] = [1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32]
+	let defs: List[U32] = [
+		1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+		1u32, 1u32, 1u32, 0u32,
+	]
 	let enc1 = EncodeRleHybrid(defs, 1)
 	let dec1 = match DecodeRleHybrid(enc1, 1, defs.Len()) {
 		.Ok(v) => v
@@ -649,7 +685,10 @@ fun TestRleBitPackingHybridVectors(t: ^testing.Test) {
 	}
 
 	// 3-bit values across bit-packed + RLE boundaries
-	let vals3: List[U32] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 2u32, 6u32]
+	let vals3: List[U32] = [
+		0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32, 5u32,
+		5u32, 5u32, 2u32, 6u32,
+	]
 	let enc3 = EncodeRleHybrid(vals3, 3)
 	let dec3 = match DecodeRleHybrid(enc3, 3, vals3.Len()) {
 		.Ok(v) => v
@@ -666,7 +705,10 @@ fun TestRleBitPackingHybridVectors(t: ^testing.Test) {
 	}
 
 	// 10-bit multi-byte values
-	let vals10: List[U32] = [100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 513u32, 1023u32, 0u32, 42u32]
+	let vals10: List[U32] = [
+		100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 100u32, 513u32, 1023u32,
+		0u32, 42u32,
+	]
 	let enc10 = EncodeRleHybrid(vals10, 10)
 	let dec10 = match DecodeRleHybrid(enc10, 10, vals10.Len()) {
 		.Ok(v) => v
@@ -779,7 +821,11 @@ fun TestParquetSnappyDecompressionBombRejected(t: ^testing.Test) {
 
 @Test
 fun TestGroupByCompositeKeyNoDelimiterOrNullCollision(t: ^testing.Test) {
-	let df = match DataFrame.New([Series.FromOptUtf8("k1", [.Some("a|b"), .Some("a"), .Some("a|b"), .None, .Some("null"), .None]), Series.FromUtf8("k2", ["c", "b|c", "c", "x", "x", "x"]), Series.FromInt64("v", [1, 2, 3, 4, 5, 6])]) {
+	let df = match DataFrame.New([
+		Series.FromOptUtf8("k1", [.Some("a|b"), .Some("a"), .Some("a|b"), .None, .Some("null"), .None]),
+		Series.FromUtf8("k2", ["c", "b|c", "c", "x", "x", "x"]),
+		Series.FromInt64("v", [1, 2, 3, 4, 5, 6]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -859,7 +905,13 @@ fun TestParquetRoundTripAllTypesMultiRowGroupAndErrors(t: ^testing.Test) {
 	let b2: List[U8] = [0xFEu8, 0xFFu8]
 	let b4: List[U8] = []
 
-	let df = match DataFrame.New([Series.FromOptInt64("i64_col", [.Some(-9223372036854775807), .None, .Some(0), .Some(42), .Some(9876543210)]), Series.FromOptFloat64("f64_col", [.Some(3.141592653589793), .Some(-0.0), .None, .Some(1.5e-12), .Some(42.25)]), Series.FromOptBool("bool_col", [.Some(true), .Some(false), .None, .Some(true), .Some(false)]), Series.FromOptUtf8("utf8_col", [.Some("alpha"), .None, .Some("hello, parquet!"), .Some(""), .Some("omega")]), Series.FromOptBinary("bin_col", [.Some(b0), .None, .Some(b2), .None, .Some(b4)])]) {
+	let df = match DataFrame.New([
+		Series.FromOptInt64("i64_col", [.Some(-9223372036854775807), .None, .Some(0), .Some(42), .Some(9876543210)]),
+		Series.FromOptFloat64("f64_col", [.Some(3.141592653589793), .Some(-0.0), .None, .Some(1.5e-12), .Some(42.25)]),
+		Series.FromOptBool("bool_col", [.Some(true), .Some(false), .None, .Some(true), .Some(false)]),
+		Series.FromOptUtf8("utf8_col", [.Some("alpha"), .None, .Some("hello, parquet!"), .Some(""), .Some("omega")]),
+		Series.FromOptBinary("bin_col", [.Some(b0), .None, .Some(b2), .None, .Some(b4)]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -1037,9 +1089,9 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 	// -10i32 = 0xFFFFFFF6
 	let v0 = -10 as I32 as U32
 	body0.Push((v0 & 0xFFu32) as U8)
-	body0.Push((v0 >> 8u32 & 0xFFu32) as U8)
-	body0.Push((v0 >> 16u32 & 0xFFu32) as U8)
-	body0.Push((v0 >> 24u32 & 0xFFu32) as U8)
+	body0.Push(((v0 >> 8u32) & 0xFFu32) as U8)
+	body0.Push(((v0 >> 16u32) & 0xFFu32) as U8)
+	body0.Push(((v0 >> 24u32) & 0xFFu32) as U8)
 	// 0i32
 	body0.Push(0u8)
 	body0.Push(0u8)
@@ -1048,9 +1100,9 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 	// 123456i32
 	let v2 = 123456 as I32 as U32
 	body0.Push((v2 & 0xFFu32) as U8)
-	body0.Push((v2 >> 8u32 & 0xFFu32) as U8)
-	body0.Push((v2 >> 16u32 & 0xFFu32) as U8)
-	body0.Push((v2 >> 24u32 & 0xFFu32) as U8)
+	body0.Push(((v2 >> 8u32) & 0xFFu32) as U8)
+	body0.Push(((v2 >> 16u32) & 0xFFu32) as U8)
+	body0.Push(((v2 >> 24u32) & 0xFFu32) as U8)
 
 	var pw0 = ThriftWriter.New()
 	pw0.BeginStruct()
@@ -1079,9 +1131,9 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 	for fv in fVals {
 		let bits = F32ToBits(fv)
 		body1.Push((bits & 0xFFu32) as U8)
-		body1.Push((bits >> 8u32 & 0xFFu32) as U8)
-		body1.Push((bits >> 16u32 & 0xFFu32) as U8)
-		body1.Push((bits >> 24u32 & 0xFFu32) as U8)
+		body1.Push(((bits >> 8u32) & 0xFFu32) as U8)
+		body1.Push(((bits >> 16u32) & 0xFFu32) as U8)
+		body1.Push(((bits >> 24u32) & 0xFFu32) as U8)
 	}
 	var pw1 = ThriftWriter.New()
 	pw1.BeginStruct()
@@ -1171,9 +1223,9 @@ fun TestParquetDecodeInt32FloatAndRequiredColumns(t: ^testing.Test) {
 	}
 	let fLen = fBytes.Len() as U32
 	out.Push((fLen & 0xFFu32) as U8)
-	out.Push((fLen >> 8u32 & 0xFFu32) as U8)
-	out.Push((fLen >> 16u32 & 0xFFu32) as U8)
-	out.Push((fLen >> 24u32 & 0xFFu32) as U8)
+	out.Push(((fLen >> 8u32) & 0xFFu32) as U8)
+	out.Push(((fLen >> 16u32) & 0xFFu32) as U8)
+	out.Push(((fLen >> 24u32) & 0xFFu32) as U8)
 	out.Push(b'P')
 	out.Push(b'A')
 	out.Push(b'R')
@@ -1313,7 +1365,13 @@ fun TestEmptySingleColumnAllNullAndMixedTypes(t: ^testing.Test) {
 	}
 
 	// 3. All-null columns across all dtypes
-	let allNull = match DataFrame.New([Series.FromOptInt64("ni", [.None, .None, .None]), Series.FromOptFloat64("nf", [.None, .None, .None]), Series.FromOptBool("nb", [.None, .None, .None]), Series.FromOptUtf8("ns", [.None, .None, .None]), Series.FromOptBinary("nbin", [.None, .None, .None])]) {
+	let allNull = match DataFrame.New([
+		Series.FromOptInt64("ni", [.None, .None, .None]),
+		Series.FromOptFloat64("nf", [.None, .None, .None]),
+		Series.FromOptBool("nb", [.None, .None, .None]),
+		Series.FromOptUtf8("ns", [.None, .None, .None]),
+		Series.FromOptBinary("nbin", [.None, .None, .None]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -1389,7 +1447,7 @@ fun TestEmptySingleColumnAllNullAndMixedTypes(t: ^testing.Test) {
 		.Err(_) => t.Assert(false)
 	}
 
-	let mixedNdjson = "{\"k\":1,\"mix\":true}\n{\"k\":\"two\",\"mix\":42}\n"
+	let mixedNdjson = #"{"k":1,"mix":true}\#n{"k":"two","mix":42}\#n"#
 	let mJsonDf = match DataFrame.FromJsonLines(mixedNdjson) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -1417,7 +1475,11 @@ fun TestEmptySingleColumnAllNullAndMixedTypes(t: ^testing.Test) {
 
 @Test
 fun TestParquetProjectionAndRowGroupMemoryLimit(t: ^testing.Test) {
-	let df = match DataFrame.New([Series.FromInt64("id", [1, 2, 3, 4, 5, 6]), Series.FromFloat64("val", [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]), Series.FromUtf8("tag", ["a", "b", "c", "d", "e", "f"])]) {
+	let df = match DataFrame.New([
+		Series.FromInt64("id", [1, 2, 3, 4, 5, 6]),
+		Series.FromFloat64("val", [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]),
+		Series.FromUtf8("tag", ["a", "b", "c", "d", "e", "f"]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -1594,7 +1656,7 @@ fun TestLarge100kRowsDataFrameAndParquet(t: ^testing.Test) {
 @Test
 fun TestNdjsonUnicodeSurrogateEscapes(t: ^testing.Test) {
 	// Valid surrogate pair -> 4-byte UTF-8 emoji; BMP escapes -> 2/3-byte UTF-8; escaped keys too.
-	let ndjson = "{\"emoji\":\"\\uD83D\\uDE00\",\"bmp\":\"caf\\u00E9 \\u4E2D\",\"key\\uD83D\\uDE80\":\"rocket\",\"edge\":\"\\uD7FF\\uE000\"}\n"
+	let ndjson = #"{"emoji":"\uD83D\uDE00","bmp":"caf\u00E9 \u4E2D","key\uD83D\uDE80":"rocket","edge":"\uD7FF\uE000"}\#n"#
 	let df = match DataFrame.FromJsonLines(ndjson) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -1649,7 +1711,13 @@ fun TestNdjsonUnicodeSurrogateEscapes(t: ^testing.Test) {
 	}
 
 	// Unpaired / malformed UTF-16 surrogates are rejected with ParseError.
-	let badInputs: List[String] = ["{\"s\":\"\\uD83D\"}\n", "{\"s\":\"\\uD83Dabc\"}\n", "{\"s\":\"\\uD83D\\u0041\"}\n", "{\"s\":\"\\uDE00\"}\n", "{\"s\":\"\\u12\"}\n"]
+	let badInputs: List[String] = [
+		#"{"s":"\uD83D"}\#n"#,
+		#"{"s":"\uD83Dabc"}\#n"#,
+		#"{"s":"\uD83D\u0041"}\#n"#,
+		#"{"s":"\uDE00"}\#n"#,
+		#"{"s":"\u12"}\#n"#,
+	]
 	for bad in badInputs {
 		match DataFrame.FromJsonLines(bad) {
 			.Ok(_) => t.Assert(false)
@@ -1674,10 +1742,14 @@ fun TestRawAccessorsReturnDefensiveCopies(t: ^testing.Test) {
 	let rawFlt = sFlt.RawFloat64()
 	rawFlt[0] = 99.0
 	rawFlt.Push(-1.0)
-	t.Assert(NearEq(match sFlt.GetFloat64(0) {
-		.Some(v) => v
-		.None => 0.0
-	}, 1.5, 1e-9))
+	t.Assert(NearEq(
+		match sFlt.GetFloat64(0) {
+			.Some(v) => v
+			.None => 0.0
+		},
+		1.5,
+		1e-9,
+	))
 	t.Assert(sFlt.Len() == 2)
 	t.Assert(NearEq(sFlt.RawFloat64()[0], 1.5, 1e-9))
 
@@ -1770,7 +1842,14 @@ fun BuildSyntheticIndexPage() -> List[U8] {
 	w.Bytes()
 }
 
-fun BuildSyntheticInt64Parquet(pages: List[List[U8]], optional: Bool, fileNumRows: I64, rgNumRows: I64, colNumValues: I64, totalCompOverride: I64) -> List[U8] {
+fun BuildSyntheticInt64Parquet(
+	pages: List[List[U8]],
+	optional: Bool,
+	fileNumRows: I64,
+	rgNumRows: I64,
+	colNumValues: I64,
+	totalCompOverride: I64,
+) -> List[U8] {
 	let out: List[U8] = []
 	out.Push(b'P')
 	out.Push(b'A')
@@ -1783,8 +1862,16 @@ fun BuildSyntheticInt64Parquet(pages: List[List[U8]], optional: Bool, fileNumRow
 		}
 	}
 	let actualBytes = out.Len() - colOffset
-	let totalComp = if totalCompOverride >= 0 { totalCompOverride } else { actualBytes as I64 }
-	let rep = if optional { PQ_REP_OPTIONAL } else { PQ_REP_REQUIRED }
+	let totalComp = if totalCompOverride >= 0 {
+		totalCompOverride
+	} else {
+		actualBytes as I64
+	}
+	let rep = if optional {
+		PQ_REP_OPTIONAL
+	} else {
+		PQ_REP_REQUIRED
+	}
 	var fw = ThriftWriter.New()
 	fw.BeginStruct()
 	fw.WriteI32Field(1 as I16, 1 as I32)
@@ -1965,9 +2052,14 @@ fun TestParquetPageLoopBoundariesAndMultiPageDecode(t: ^testing.Test) {
 fun TestHotPathFilterFormattingAndConversion(t: ^testing.Test) {
 	// 1. Direct mask gather across all dtypes (including nulls and defensive Binary copies)
 	let b0: List[U8] = [1u8, 2u8]
-	let b1: List[U8] = [3u8]
 	let b2: List[U8] = [4u8, 5u8, 6u8]
-	let df = match DataFrame.New([Series.FromOptInt64("ni", [.Some(-12), .None, .Some(7)]), Series.FromOptFloat64("nf", [.Some(1.5), .Some(2.5), .None]), Series.FromOptBool("nb", [.Some(true), .None, .Some(false)]), Series.FromOptUtf8("ns", [.Some("a,b"), .Some("line\nbreak"), .Some("z")]), Series.FromOptBinary("nbin", [.Some(b0), .None, .Some(b2)])]) {
+	let df = match DataFrame.New([
+		Series.FromOptInt64("ni", [.Some(-12), .None, .Some(7)]),
+		Series.FromOptFloat64("nf", [.Some(1.5), .Some(2.5), .None]),
+		Series.FromOptBool("nb", [.Some(true), .None, .Some(false)]),
+		Series.FromOptUtf8("ns", [.Some("a,b"), .Some("line\nbreak"), .Some("z")]),
+		Series.FromOptBinary("nbin", [.Some(b0), .None, .Some(b2)]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -2050,19 +2142,27 @@ fun TestHotPathFilterFormattingAndConversion(t: ^testing.Test) {
 
 	// 2. CSV/NDJSON formatting from raw views matches original semantics.
 	let outCsv = df.ToCsv()
-	let expectedCsv = "ni,nf,nb,ns,nbin\n-12,1.5,true,\"a,b\",AQI=\n,2.5,,\"line\nbreak\",\n7,,false,z,BAUG\n"
+	let expectedCsv = """
+		ni,nf,nb,ns,nbin
+		-12,1.5,true,"a,b",AQI=
+		,2.5,,"line
+		break",
+		7,,false,z,BAUG
+
+		"""
 	t.Equal(outCsv, expectedCsv)
 
 	// Custom delimiter that appears inside an integer token must still be quoted.
-	let dashCsv = df.Slice(0, 1).ToCsvWith(CsvOptions{ delimiter: b'-'; hasHeader: true; inferTypes: true })
-	t.Assert(dashCsv.Contains("\"-12\""))
+	let dashCsv = df.Slice(0, 1)
+		.ToCsvWith(CsvOptions{ delimiter: b'-'; hasHeader: true; inferTypes: true })
+	t.Assert(dashCsv.Contains(#""-12""#))
 
 	let outJson = df.ToJsonLines()
-	let expectedJson = """
+	let expectedJson = #"""
 		{"ni":-12,"nf":1.5,"nb":true,"ns":"a,b","nbin":"AQI="}
-		{"ni":null,"nf":2.5,"nb":null,"ns":"line\\nbreak","nbin":null}
+		{"ni":null,"nf":2.5,"nb":null,"ns":"line\nbreak","nbin":null}
 		{"ni":7,"nf":null,"nb":false,"ns":"z","nbin":"BAUG"}
-		"""
+		"""#
 	t.Equal(outJson, expectedJson)
 
 	// Formatting cache in ToTableString renders each cell once and stays deterministic.
@@ -2101,10 +2201,26 @@ fun TestHotPathFilterFormattingAndConversion(t: ^testing.Test) {
 
 fun DataTypeKeySeries(name: String, dtype: DataType, nullable: Bool) -> Series {
 	match dtype {
-		.Int64 => if nullable { Series.FromOptInt64(name, [.None, .Some(1)]) } else { Series.FromInt64(name, [1]) }
-		.Float64 => if nullable { Series.FromOptFloat64(name, [.None, .Some(1.0)]) } else { Series.FromFloat64(name, [1.0]) }
-		.Bool => if nullable { Series.FromOptBool(name, [.None, .Some(true)]) } else { Series.FromBool(name, [true]) }
-		.Utf8 => if nullable { Series.FromOptUtf8(name, [.None, .Some("key")]) } else { Series.FromUtf8(name, ["key"]) }
+		.Int64 => if nullable {
+			Series.FromOptInt64(name, [.None, .Some(1)])
+		} else {
+			Series.FromInt64(name, [1])
+		}
+		.Float64 => if nullable {
+			Series.FromOptFloat64(name, [.None, .Some(1.0)])
+		} else {
+			Series.FromFloat64(name, [1.0])
+		}
+		.Bool => if nullable {
+			Series.FromOptBool(name, [.None, .Some(true)])
+		} else {
+			Series.FromBool(name, [true])
+		}
+		.Utf8 => if nullable {
+			Series.FromOptUtf8(name, [.None, .Some("key")])
+		} else {
+			Series.FromUtf8(name, ["key"])
+		}
 		.Binary => if nullable {
 			let b: List[U8] = [1u8]
 			Series.FromOptBinary(name, [.None, .Some(b)])
@@ -2166,7 +2282,13 @@ fun TestJoinKeyDataTypeCompatibilityAllVariants(t: ^testing.Test) {
 @Test
 fun TestBatchGatherZeroKeptMaskAndBoundsAdversarial(t: ^testing.Test) {
 	let blob: List[U8] = [9u8, 8u8]
-	let df = match DataFrame.New([Series.FromOptInt64("i", [.Some(1), .None, .Some(3), .Some(4)]), Series.FromOptFloat64("f", [.Some(1.5), .Some(2.5), .None, .Some(4.5)]), Series.FromOptBool("b", [.Some(true), .Some(false), .None, .Some(true)]), Series.FromOptUtf8("s", [.Some("x"), .Some("y"), .Some("z"), .None]), Series.FromOptBinary("bin", [.Some(blob), .None, .Some(blob), .Some(blob)])]) {
+	let df = match DataFrame.New([
+		Series.FromOptInt64("i", [.Some(1), .None, .Some(3), .Some(4)]),
+		Series.FromOptFloat64("f", [.Some(1.5), .Some(2.5), .None, .Some(4.5)]),
+		Series.FromOptBool("b", [.Some(true), .Some(false), .None, .Some(true)]),
+		Series.FromOptUtf8("s", [.Some("x"), .Some("y"), .Some("z"), .None]),
+		Series.FromOptBinary("bin", [.Some(blob), .None, .Some(blob), .Some(blob)]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -2306,10 +2428,16 @@ fun TestNativeNumericKeyCsvDelimiterAndMaskGatherRegression(t: ^testing.Test) {
 		}
 	}
 	t.Equal(floatDf.ToCsv(), "v\n-1.5\n2.5\n")
-	t.Equal(floatDf.ToCsvWith(CsvOptions{ delimiter: b'-'; hasHeader: true; inferTypes: false }), "v\n\"-1.5\"\n2.5\n")
+	t.Equal(
+		floatDf.ToCsvWith(CsvOptions{ delimiter: b'-'; hasHeader: true; inferTypes: false }),
+		#"v\#n"-1.5"\#n2.5\#n"#,
+	)
 
 	// Exact-capacity mask gather preserves all kept values and null slots across dtypes.
-	let maskDf = match DataFrame.New([Series.FromOptInt64("i", [.Some(10), .None, .Some(30)]), Series.FromOptBool("b", [.Some(true), .Some(false), .None])]) {
+	let maskDf = match DataFrame.New([
+		Series.FromOptInt64("i", [.Some(10), .None, .Some(30)]),
+		Series.FromOptBool("b", [.Some(true), .Some(false), .None]),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)

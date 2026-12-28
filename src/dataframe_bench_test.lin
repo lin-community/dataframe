@@ -27,7 +27,7 @@ fun BenchSeriesSum100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("val", .Float64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Sum()) })
+	b.Iter { => b.Keep(col.Sum()) }
 }
 
 @Bench
@@ -38,7 +38,7 @@ fun BenchSeriesMin100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("val", .Float64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Min()) })
+	b.Iter { => b.Keep(col.Min()) }
 }
 
 @Bench
@@ -49,7 +49,7 @@ fun BenchSeriesMax100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("val", .Float64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Max()) })
+	b.Iter { => b.Keep(col.Max()) }
 }
 
 @Bench
@@ -60,7 +60,7 @@ fun BenchSeriesMean100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("val", .Float64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Mean()) })
+	b.Iter { => b.Keep(col.Mean()) }
 }
 
 @Bench
@@ -71,7 +71,7 @@ fun BenchSeriesSumI64100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("id", .Int64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Sum()) })
+	b.Iter { => b.Keep(col.Sum()) }
 }
 
 @Bench
@@ -82,7 +82,7 @@ fun BenchSeriesMinI64100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("id", .Int64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Min()) })
+	b.Iter { => b.Keep(col.Min()) }
 }
 
 @Bench
@@ -93,7 +93,7 @@ fun BenchSeriesMaxI64100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("id", .Int64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Max()) })
+	b.Iter { => b.Keep(col.Max()) }
 }
 
 @Bench
@@ -104,7 +104,7 @@ fun BenchSeriesMeanI64100k(b: ^testing.Bench) {
 		.Err(_) => Series.Empty("id", .Int64)
 	}
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(col.Mean()) })
+	b.Iter { => b.Keep(col.Mean()) }
 }
 
 @Bench
@@ -117,7 +117,7 @@ fun BenchSeriesScalarSumF64100k(b: ^testing.Bench) {
 	let raw = col.RawFloat64View()
 	let valid = col.validity
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(ScalarSumF64(raw, valid)) })
+	b.Iter { => b.Keep(ScalarSumF64(raw, valid)) }
 }
 
 @Bench
@@ -130,7 +130,7 @@ fun BenchSeriesScalarSumI64100k(b: ^testing.Bench) {
 	let raw = col.RawInt64View()
 	let valid = col.validity
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(ScalarSumI64(raw, valid)) })
+	b.Iter { => b.Keep(ScalarSumI64(raw, valid)) }
 }
 
 @Bench
@@ -143,7 +143,7 @@ fun BenchSeriesScalarMinF64100k(b: ^testing.Bench) {
 	let raw = col.RawFloat64View()
 	let valid = col.validity
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(ScalarMinF64(raw, valid)) })
+	b.Iter { => b.Keep(ScalarMinF64(raw, valid)) }
 }
 
 @Bench
@@ -156,7 +156,7 @@ fun BenchSeriesScalarMaxF64100k(b: ^testing.Bench) {
 	let raw = col.RawFloat64View()
 	let valid = col.validity
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(ScalarMaxF64(raw, valid)) })
+	b.Iter { => b.Keep(ScalarMaxF64(raw, valid)) }
 }
 
 @Bench
@@ -169,17 +169,17 @@ fun BenchSeriesScalarMeanF64100k(b: ^testing.Bench) {
 	let raw = col.RawFloat64View()
 	let valid = col.validity
 	b.SetBytes(100000 * 8)
-	b.Iter(() => { b.Keep(ScalarMeanF64(raw, valid)) })
+	b.Iter { => b.Keep(ScalarMeanF64(raw, valid)) }
 }
 
 @Bench
 fun BenchDataFrameSlice10k(b: ^testing.Bench) {
 	let df = MakeBenchFrame(100000)
 	b.SetBytes(10000 * 24)
-	b.Iter(() => {
+	b.Iter { =>
 		let sl = df.Slice(25000, 10000)
 		b.Keep(sl.NumRows())
-	})
+	}
 }
 
 @Bench
@@ -187,7 +187,7 @@ fun BenchDataFrameGroupByAgg10k(b: ^testing.Bench) {
 	let df = MakeBenchFrame(10000)
 	let specs = [AggSpec.Count("val", "n"), AggSpec.Sum("val", "s"), AggSpec.Mean("val", "m")]
 	b.SetBytes(10000 * 24)
-	b.Iter(() => {
+	b.Iter { =>
 		match df.GroupBy(["grp"]) {
 			.Ok(gb) => match gb.Agg(specs) {
 				.Ok(res) => b.Keep(res.NumRows())
@@ -195,19 +195,19 @@ fun BenchDataFrameGroupByAgg10k(b: ^testing.Bench) {
 			}
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchDataFrameSort10k(b: ^testing.Bench) {
 	let df = MakeBenchFrame(10000)
 	b.SetBytes(10000 * 24)
-	b.Iter(() => {
+	b.Iter { =>
 		match df.SortBy("id", true) {
 			.Ok(res) => b.Keep(res.NumRows())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -219,12 +219,12 @@ fun BenchParquetReadSnappy10k(b: ^testing.Bench) {
 		.Err(_) => emptyPq
 	}
 	b.SetBytes(pq.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DataFrame.FromParquet(pq) {
 			.Ok(out) => b.Keep(out.NumRows())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -237,12 +237,12 @@ fun BenchParquetProjectedRead10k(b: ^testing.Bench) {
 	}
 	let opts = ParquetReadOptions.Project(["id"])
 	b.SetBytes(pq.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DataFrame.FromParquetWith(pq, opts) {
 			.Ok(out) => b.Keep(out.NumRows())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -255,26 +255,29 @@ fun BenchDataFrameFilterByMask100k(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(100000 * 24)
-	b.Iter(() => {
+	b.Iter { =>
 		match df.FilterByMask(mask) {
 			.Ok(out) => b.Keep(out.NumRows())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchDataFrameToCsv10k(b: ^testing.Bench) {
 	let df = MakeBenchFrame(10000)
 	b.SetBytes(10000 * 24)
-	b.Iter(() => {
+	b.Iter { =>
 		let s = df.ToCsv()
 		b.Keep(s.Len())
-	})
+	}
 }
 
 fun MakeParquetProBenchFrame(n: I64) -> DataFrame {
-	let depts: Slice[String] = ["engineering", "platform-infra", "data-science", "security-ops", "product-design", "finance-core", "customer-success", "supply-chain"]
+	let depts: Slice[String] = [
+		"engineering", "platform-infra", "data-science", "security-ops", "product-design",
+		"finance-core", "customer-success", "supply-chain",
+	]
 	let ids = List[I64].WithCapacity(n)
 	let idValid = List[Bool].WithCapacity(n)
 	let deptData = List[String].WithCapacity(n)
@@ -291,7 +294,11 @@ fun MakeParquetProBenchFrame(n: I64) -> DataFrame {
 		valValid.Push(true)
 		i += 1
 	}
-	match DataFrame.New([SeriesFromInt64Raw("id", ids, idValid), SeriesFromUtf8Raw("dept", deptData, deptValid), SeriesFromFloat64Raw("val", vals, valValid)]) {
+	match DataFrame.New([
+		SeriesFromInt64Raw("id", ids, idValid),
+		SeriesFromUtf8Raw("dept", deptData, deptValid),
+		SeriesFromFloat64Raw("val", vals, valValid),
+	]) {
 		.Ok(df) => df
 		.Err(_) => DataFrame.Empty()
 	}
@@ -302,12 +309,12 @@ fun BenchParquetWriteZstd100k(b: ^testing.Bench) {
 	let df = MakeParquetProBenchFrame(100000)
 	let opts = ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 25000; enableDictionary: true }
 	b.SetBytes(100000 * 28)
-	b.Iter(() => {
+	b.Iter { =>
 		match df.ToParquetWith(opts) {
 			.Ok(bytes) => b.Keep(bytes.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -319,12 +326,12 @@ fun BenchParquetReadDict100k(b: ^testing.Bench) {
 		.Err(_) => emptyPq
 	}
 	b.SetBytes(pq.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DataFrame.FromParquet(pq) {
 			.Ok(out) => b.Keep(out.NumRows())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -338,12 +345,12 @@ fun BenchParquetPushdownSkip(b: ^testing.Bench) {
 	}
 	let opts = ParquetReadOptions.WithPredicates([ParquetPredicate.GtEq("id", .Int64(95000)), ParquetPredicate.Lt("id", .Int64(100000))])
 	b.SetBytes(pq.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DataFrame.FromParquetWithStats(pq, opts) {
 			.Ok(res) => b.Keep(res.frame.NumRows() + res.stats.skippedRowGroups)
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -352,7 +359,7 @@ fun BenchSnappyVsZstd(b: ^testing.Bench) {
 	let snappyOpts = ParquetWriteOptions{ compression: .Snappy; rowGroupSize: 10000; enableDictionary: true }
 	let zstdOpts = ParquetWriteOptions{ compression: .Zstd; rowGroupSize: 10000; enableDictionary: true }
 	b.SetBytes(10000 * 28 * 2)
-	b.Iter(() => {
+	b.Iter { =>
 		var total: I64 = 0
 		match df.ToParquetWith(snappyOpts) {
 			.Ok(sb) => {
@@ -367,5 +374,5 @@ fun BenchSnappyVsZstd(b: ^testing.Bench) {
 			.Err(_) => {}
 		}
 		b.Keep(total)
-	})
+	}
 }

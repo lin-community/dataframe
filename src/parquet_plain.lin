@@ -1,6 +1,14 @@
 import core.bits
 
-fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8], startPos: I64, endPos: I64, physType: I32, validStart: I64, count: I64) -> Unit ! DataFrameError {
+fun DecodePlainValuesIntoBuilder(
+	dest: ParquetColumnBuilder,
+	pageBytes: List[U8],
+	startPos: I64,
+	endPos: I64,
+	physType: I32,
+	validStart: I64,
+	count: I64,
+) -> Unit ! DataFrameError {
 	var pos = startPos
 	let valid = dest.validity
 	if physType == PQ_TYPE_BOOLEAN {
@@ -15,7 +23,7 @@ fun DecodePlainValuesIntoBuilder(dest: ParquetColumnBuilder, pageBytes: List[U8]
 				if byteIdx >= endPos {
 					return .Err(DataFrameError.ParquetError("truncated PLAIN BOOLEAN data"))
 				}
-				let bit = pageBytes[byteIdx] >> (bitIdx & 7) as U8 & 1u8
+				let bit = (pageBytes[byteIdx] >> ((bitIdx & 7) as U8)) & 1u8
 				out.Push(bit != 0u8)
 				bitIdx += 1
 			}

@@ -1,9 +1,9 @@
-import core.bits
-
 /// Encodes non-negative integers (`0 <= v < 2^bitWidth`) using Parquet's RLE/Bit-Packing Hybrid encoding.
 pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
 	let out: List[U8] = []
-	if bitWidth <= 0 || values.Len() == 0 { return out }
+	if bitWidth <= 0 || values.Len() == 0 {
+		return out
+	}
 	let byteWidth = (bitWidth + 7) / 8
 	let n = values.Len()
 	var i: I64 = 0
@@ -15,12 +15,12 @@ pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
 		for i + runLen < n && values[i + runLen] == first {
 			runLen += 1
 		}
-		if runLen >= 8 || i + runLen == n && runLen >= 2 {
-			let header = runLen as U32 << 1u32
+		if runLen >= 8 || (i + runLen == n && runLen >= 2) {
+			let header = (runLen as U32) << 1u32
 			AppendVarint32(out, header)
 			var bi: I64 = 0
 			for bi < byteWidth {
-				out.Push((first >> (bi * 8) as U32 & 0xFFu32) as U8)
+				out.Push(((first >> ((bi * 8) as U32)) & 0xFFu32) as U8)
 				bi += 1
 			}
 			i += runLen
@@ -36,13 +36,17 @@ pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
 					for i + packCount + ahead < n && ahead < 8 && values[i + packCount + ahead] == cur {
 						ahead += 1
 					}
-					if ahead >= 8 { break }
+					if ahead >= 8 {
+						break
+					}
 				}
 				packCount += 1
-				if packCount >= 504 { break }
+				if packCount >= 504 {
+					break
+				}
 			}
 			let numGroups = (packCount + 7) / 8
-			let header = numGroups as U32 << 1u32 | 1u32
+			let header = ((numGroups as U32) << 1u32) | 1u32
 			AppendVarint32(out, header)
 
 			var g: I64 = 0
@@ -52,9 +56,17 @@ pub fun EncodeRleHybrid(values: List[U32], bitWidth: I64) -> List[U8] {
 				var k: I64 = 0
 				for k < 8 {
 					let idx = packStart + g * 8 + k
-					let val = if idx < packStart + packCount { values[idx] as U64 } else { 0u64 }
-					let mask = if bitWidth >= 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
-					bitBuf = bitBuf | (val & mask) << bitsInBuf as U64
+					let val = if idx < packStart + packCount {
+						values[idx] as U64
+					} else {
+						0u64
+					}
+					let mask = if bitWidth >= 32 {
+						0xFFFFFFFFu64
+					} else {
+						(1u64 << (bitWidth as U64)) - 1u64
+					}
+					bitBuf = bitBuf | ((val & mask) << (bitsInBuf as U64))
 					bitsInBuf += bitWidth
 					for bitsInBuf >= 8 {
 						out.Push((bitBuf & 0xFFu64) as U8)
@@ -79,12 +91,20 @@ pub fun DecodeRleHybrid(data: List[U8], bitWidth: I64, count: I64) -> List[U32] 
 	DecodeRleHybridRange(data, 0, data.Len(), bitWidth, count)
 }
 
-fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, count: I64) -> List[U32] ! DataFrameError {
+fun DecodeRleHybridRange(
+	data: List[U8],
+	start: I64,
+	end: I64,
+	bitWidth: I64,
+	count: I64,
+) -> List[U32] ! DataFrameError {
 	let out: List[U32] = []
 	if count < 0 || bitWidth < 0 || bitWidth > 32 {
 		return .Err(DataFrameError.ParquetError("invalid RLE hybrid parameters"))
 	}
-	if count == 0 { return .Ok(out) }
+	if count == 0 {
+		return .Ok(out)
+	}
 	if bitWidth == 0 {
 		var i: I64 = 0
 		for i < count {
@@ -95,7 +115,11 @@ fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, co
 	}
 
 	let byteWidth = (bitWidth + 7) / 8
-	let mask = if bitWidth == 32 { 0xFFFFFFFFu64 } else { (1u64 << bitWidth as U64) - 1u64 }
+	let mask = if bitWidth == 32 {
+		0xFFFFFFFFu64
+	} else {
+		(1u64 << (bitWidth as U64)) - 1u64
+	}
 	var pos = start
 
 	for out.Len() < count {
@@ -106,7 +130,7 @@ fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, co
 		let header = hdrPair.0
 		pos = hdrPair.1
 
-		if header & 1u32 == 0u32 {
+		if (header & 1u32) == 0u32 {
 			// RLE run
 			let runLen = (header >> 1u32) as I64
 			if pos + byteWidth > end {
@@ -115,7 +139,7 @@ fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, co
 			var val: U32 = 0u32
 			var bi: I64 = 0
 			for bi < byteWidth {
-				val = val | data[pos + bi] as U32 << (bi * 8) as U32
+				val = val | ((data[pos + bi] as U32) << ((bi * 8) as U32))
 				bi += 1
 			}
 			pos += byteWidth
@@ -138,12 +162,12 @@ fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, co
 			var vIdx: I64 = 0
 			for vIdx < totalVals {
 				for bitsInBuf < bitWidth && pos < endPos {
-					bitBuf = bitBuf | data[pos] as U64 << bitsInBuf as U64
+					bitBuf = bitBuf | ((data[pos] as U64) << (bitsInBuf as U64))
 					bitsInBuf += 8
 					pos += 1
 				}
 				let v = (bitBuf & mask) as U32
-				bitBuf = bitBuf >> bitWidth as U64
+				bitBuf = bitBuf >> (bitWidth as U64)
 				bitsInBuf -= bitWidth
 				if out.Len() < count {
 					out.Push(v)
@@ -156,11 +180,19 @@ fun DecodeRleHybridRange(data: List[U8], start: I64, end: I64, bitWidth: I64, co
 	.Ok(out)
 }
 
-fun DecodeRleHybridBoolRangeInto(dest: List[Bool], data: List[U8], start: I64, end: I64, count: I64) -> Unit ! DataFrameError {
+fun DecodeRleHybridBoolRangeInto(
+	dest: List[Bool],
+	data: List[U8],
+	start: I64,
+	end: I64,
+	count: I64,
+) -> Unit ! DataFrameError {
 	if count < 0 {
 		return .Err(DataFrameError.ParquetError("invalid RLE hybrid count"))
 	}
-	if count == 0 { return .Ok(.()) }
+	if count == 0 {
+		return .Ok(.())
+	}
 	var decoded: I64 = 0
 	var pos = start
 	for decoded < count {
@@ -171,7 +203,7 @@ fun DecodeRleHybridBoolRangeInto(dest: List[Bool], data: List[U8], start: I64, e
 		let header = hdrPair.0
 		pos = hdrPair.1
 
-		if header & 1u32 == 0u32 {
+		if (header & 1u32) == 0u32 {
 			let runLen = (header >> 1u32) as I64
 			if pos + 1 > end {
 				return .Err(DataFrameError.ParquetError("truncated RLE run value"))
@@ -194,7 +226,7 @@ fun DecodeRleHybridBoolRangeInto(dest: List[Bool], data: List[U8], start: I64, e
 				let byteVal = data[pos + g]
 				var bit: U8 = 0u8
 				for bit < 8u8 && decoded < count {
-					dest.Push(byteVal >> bit & 1u8 != 0u8)
+					dest.Push(((byteVal >> bit) & 1u8) != 0u8)
 					decoded += 1
 					bit += 1u8
 				}
@@ -344,7 +376,9 @@ fun ReadSchemaElement(var r: ThriftReader) -> ParquetSchemaElement ! DataFrameEr
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 { // SchemaElement.type
 				elem.physType = try r.ReadI32()
@@ -384,7 +418,9 @@ fun ReadSchemaElement(var r: ThriftReader) -> ParquetSchemaElement ! DataFrameEr
 				r.BeginStruct()
 				for {
 					let lfh = try r.ReadFieldHeader()
-					if lfh.stop { break }
+					if lfh.stop {
+						break
+					}
 					if lfh.fieldId == PQ_FID_LOGICAL_STRING && lfh.fieldType == THRIFT_STRUCT {
 						elem.isLogicalString = true
 					}
@@ -411,7 +447,9 @@ fun ReadDataPageHeader(var r: ThriftReader) -> ParquetDataPageHeader ! DataFrame
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 { // DataPageHeader.num_values
 				hdr.numValues = try r.ReadI32()
@@ -456,7 +494,9 @@ fun ReadPageHeader(var r: ThriftReader) -> ParquetPageHeader ! DataFrameError {
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 { // PageHeader.type
 				hdr.pageType = try r.ReadI32()

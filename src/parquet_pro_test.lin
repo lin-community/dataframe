@@ -5,16 +5,22 @@ import lz4
 import std.testing
 
 fun AppendBeU32(buf: List[U8], v: U32) {
-	buf.Push((v >> 24u32 & 0xFFu32) as U8)
-	buf.Push((v >> 16u32 & 0xFFu32) as U8)
-	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
 	buf.Push((v & 0xFFu32) as U8)
 }
 
 fun MakeLowCardMixedFrame(n: I64) -> DataFrame {
-	let depts: Slice[String] = ["engineering", "platform-infra", "data-science", "security-ops", "product-design", "finance-core", "customer-success", "supply-chain"]
+	let depts: Slice[String] = [
+		"engineering", "platform-infra", "data-science", "security-ops", "product-design",
+		"finance-core", "customer-success", "supply-chain",
+	]
 	let regions: Slice[String] = ["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"]
-	let tags: List[List[U8]] = [[0x01u8, 0x02u8, 0x03u8, 0x04u8], [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], [0x10u8, 0x20u8, 0x30u8, 0x40u8]]
+	let tags: List[List[U8]] = [
+		[0x01u8, 0x02u8, 0x03u8, 0x04u8], [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8],
+		[0x10u8, 0x20u8, 0x30u8, 0x40u8],
+	]
 
 	let ids = List[I64].WithCapacity(n)
 	let idValid = List[Bool].WithCapacity(n)
@@ -289,7 +295,21 @@ fun TestParquetAllFiveCompressionsAndSixTypesRoundTrip(t: ^testing.Test) {
 	}
 }
 
-fun BuildSyntheticV2AndLegacyParquet(physType: I32, isUtf8: Bool, isOptional: Bool, codec: ParquetCompression, dictBody: List[U8], dictCount: I32, defBytes: List[U8], valPayload: List[U8], numValues: I32, numNulls: I32, encoding: I32, isCompressed: Bool, useV2: Bool) -> List[U8] {
+fun BuildSyntheticV2AndLegacyParquet(
+	physType: I32,
+	isUtf8: Bool,
+	isOptional: Bool,
+	codec: ParquetCompression,
+	dictBody: List[U8],
+	dictCount: I32,
+	defBytes: List[U8],
+	valPayload: List[U8],
+	numValues: I32,
+	numNulls: I32,
+	encoding: I32,
+	isCompressed: Bool,
+	useV2: Bool,
+) -> List[U8] {
 	let out: List[U8] = []
 	AppendMagicPar1(out)
 	let hasDict = dictCount > 0 as I32
@@ -403,32 +423,39 @@ fun BuildSyntheticV2AndLegacyParquet(physType: I32, isUtf8: Bool, isOptional: Bo
 	}
 
 	let totalComp = out.Len() - dictOffset
-	let rep = if isOptional { PQ_REP_OPTIONAL } else { PQ_REP_REQUIRED }
-	let schema: List[ParquetSchemaElement] = [ParquetSchemaElement{
-		name: "schema"
-		hasType: false
-		physType: 0 as I32
-		typeLength: 0 as I32
-		hasRepetition: false
-		repetitionType: 0 as I32
-		hasNumChildren: true
-		numChildren: 1 as I32
-		hasConvertedType: false
-		convertedType: 0 as I32
-		isLogicalString: false
-	}, ParquetSchemaElement{
-		name: "col"
-		hasType: true
-		physType: physType
-		typeLength: 0 as I32
-		hasRepetition: true
-		repetitionType: rep
-		hasNumChildren: false
-		numChildren: 0 as I32
-		hasConvertedType: isUtf8
-		convertedType: PQ_CONVERTED_UTF8
-		isLogicalString: isUtf8
-	}]
+	let rep = if isOptional {
+		PQ_REP_OPTIONAL
+	} else {
+		PQ_REP_REQUIRED
+	}
+	let schema: List[ParquetSchemaElement] = [
+		ParquetSchemaElement{
+			name: "schema"
+			hasType: false
+			physType: 0 as I32
+			typeLength: 0 as I32
+			hasRepetition: false
+			repetitionType: 0 as I32
+			hasNumChildren: true
+			numChildren: 1 as I32
+			hasConvertedType: false
+			convertedType: 0 as I32
+			isLogicalString: false
+		},
+		ParquetSchemaElement{
+			name: "col"
+			hasType: true
+			physType: physType
+			typeLength: 0 as I32
+			hasRepetition: true
+			repetitionType: rep
+			hasNumChildren: false
+			numChildren: 0 as I32
+			hasConvertedType: isUtf8
+			convertedType: PQ_CONVERTED_UTF8
+			isLogicalString: isUtf8
+		},
+	]
 	let cm = ParquetColumnMetaData{
 		physType: physType
 		encodings: [encoding, PQ_ENC_RLE]
@@ -474,7 +501,21 @@ fun TestParquetDataPageV2AndLegacyHadoopLz4AndInt32FloatDict(t: ^testing.Test) {
 	let idxPayload: List[U8] = [2u8]
 	AppendBytes(idxPayload, EncodeRleHybrid([0u32, 2u32, 1u32, 0u32], 2))
 
-	let v2Zstd = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_BYTE_ARRAY, true, true, .Zstd, dictBody, 3 as I32, defRle, idxPayload, 6 as I32, 2 as I32, PQ_ENC_RLE_DICTIONARY, true, true)
+	let v2Zstd = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_BYTE_ARRAY,
+		true,
+		true,
+		.Zstd,
+		dictBody,
+		3 as I32,
+		defRle,
+		idxPayload,
+		6 as I32,
+		2 as I32,
+		PQ_ENC_RLE_DICTIONARY,
+		true,
+		true,
+	)
 	let df1 = match ReadParquet(v2Zstd) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -500,7 +541,21 @@ fun TestParquetDataPageV2AndLegacyHadoopLz4AndInt32FloatDict(t: ^testing.Test) {
 	AppendLeU32(i32Vals, -42 as I32 as U32)
 	AppendLeU32(i32Vals, 0u32)
 	AppendLeU32(i32Vals, 99999u32)
-	let v2Uncomp = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_INT32, false, false, .Gzip, [], 0 as I32, [], i32Vals, 3 as I32, 0 as I32, PQ_ENC_PLAIN, false, true)
+	let v2Uncomp = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_INT32,
+		false,
+		false,
+		.Gzip,
+		[],
+		0 as I32,
+		[],
+		i32Vals,
+		3 as I32,
+		0 as I32,
+		PQ_ENC_PLAIN,
+		false,
+		true,
+	)
 	let df2 = match ReadParquet(v2Uncomp) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -518,7 +573,21 @@ fun TestParquetDataPageV2AndLegacyHadoopLz4AndInt32FloatDict(t: ^testing.Test) {
 	}
 
 	// 3. DATA_PAGE_V2 all-null optional column with empty defLevelsByteLen == 0
-	let v2AllNull = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_INT64, false, true, .Lz4Raw, [], 0 as I32, [], [], 4 as I32, 4 as I32, PQ_ENC_PLAIN, true, true)
+	let v2AllNull = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_INT64,
+		false,
+		true,
+		.Lz4Raw,
+		[],
+		0 as I32,
+		[],
+		[],
+		4 as I32,
+		4 as I32,
+		PQ_ENC_PLAIN,
+		true,
+		true,
+	)
 	let df3 = match ReadParquet(v2AllNull) {
 		.Ok(d) => d
 		.Err(_) => {
@@ -538,7 +607,21 @@ fun TestParquetDataPageV2AndLegacyHadoopLz4AndInt32FloatDict(t: ^testing.Test) {
 	let fltDef = EncodeRleHybrid([1u32, 1u32, 0u32, 1u32], 1)
 	let fltIdx: List[U8] = [1u8]
 	AppendBytes(fltIdx, EncodeRleHybrid([0u32, 1u32, 0u32], 1))
-	let legacyLz4 = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_FLOAT, false, true, .Lz4, fltDict, 2 as I32, fltDef, fltIdx, 4 as I32, 1 as I32, PQ_ENC_PLAIN_DICTIONARY, true, false)
+	let legacyLz4 = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_FLOAT,
+		false,
+		true,
+		.Lz4,
+		fltDict,
+		2 as I32,
+		fltDef,
+		fltIdx,
+		4 as I32,
+		1 as I32,
+		PQ_ENC_PLAIN_DICTIONARY,
+		true,
+		false,
+	)
 	let df4 = match ReadParquet(legacyLz4) {
 		.Ok(d) => d
 		.Err(_) => {

@@ -1,5 +1,3 @@
-import core.bits
-
 fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrameError {
 	let encs: List[I32] = []
 	let paths: List[String] = []
@@ -16,7 +14,9 @@ fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrame
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 { // ColumnMetaData.type
 				cm.physType = try r.ReadI32()
@@ -105,7 +105,9 @@ fun ReadColumnChunk(var r: ThriftReader) -> ParquetColumnChunk ! DataFrameError 
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			2 => if fh.fieldType == THRIFT_I64 { // ColumnChunk.file_offset
 				cc.fileOffset = try r.ReadI64()
@@ -131,7 +133,9 @@ fun ReadRowGroup(var r: ThriftReader) -> ParquetRowGroup ! DataFrameError {
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_LIST { // RowGroup.columns
 				let lh = try r.ReadListHeader()
@@ -173,7 +177,9 @@ fun ReadFileMetaData(var r: ThriftReader) -> ParquetFileMetaData ! DataFrameErro
 	r.BeginStruct()
 	for {
 		let fh = try r.ReadFieldHeader()
-		if fh.stop { break }
+		if fh.stop {
+			break
+		}
 		match fh.fieldId as I64 {
 			1 => if fh.fieldType == THRIFT_I32 { // FileMetaData.version
 				meta.version = try r.ReadI32()
@@ -280,7 +286,7 @@ fun EncodePlainDataPageBody(col: Series, rowStart: I64, rowCount: I64) -> List[U
 				let r = rowStart + i
 				if col.validity[r] {
 					if raw[r] {
-						curByte = curByte | 1u8 << bitPos
+						curByte = curByte | (1u8 << bitPos)
 					}
 					bitPos += 1u8
 					if bitPos == 8u8 {
@@ -333,7 +339,9 @@ fun AppendMagicPar1(out: List[U8]) {
 }
 
 fun CheckMagicPar1(data: List[U8], offset: I64) -> Bool {
-	if offset < 0 || offset + 4 > data.Len() { return false }
+	if offset < 0 || offset + 4 > data.Len() {
+		return false
+	}
 	data[offset] == b'P' && data[offset + 1] == b'A' && data[offset + 2] == b'R' && data[offset + 3] == b'1'
 }
 
@@ -399,13 +407,25 @@ pub fun WriteParquetWith(df: DataFrame, opts: ParquetWriteOptions) -> List[U8] !
 	var rowStart: I64 = 0
 	for rowStart < totalRows {
 		let rem = totalRows - rowStart
-		let rgRows = if rem > opts.rowGroupSize { opts.rowGroupSize } else { rem }
+		let rgRows = if rem > opts.rowGroupSize {
+			opts.rowGroupSize
+		} else {
+			rem
+		}
 		let chunks: List[ParquetColumnChunk] = []
 		var rgByteSize: I64 = 0
 
 		for col in cols {
-			let colStats = if opts.writeStatistics { ComputeColumnStatistics(col, rowStart, rgRows) } else { ParquetStatistics{} }
-			let dictOpt = if opts.enableDictionary { TryEncodeDictColumn(col, rowStart, rgRows, opts.dictionaryMaxCardinality) } else { .None }
+			let colStats = if opts.writeStatistics {
+				ComputeColumnStatistics(col, rowStart, rgRows)
+			} else {
+				ParquetStatistics{}
+			}
+			let dictOpt = if opts.enableDictionary {
+				TryEncodeDictColumn(col, rowStart, rgRows, opts.dictionaryMaxCardinality)
+			} else {
+				.None
+			}
 
 			match dictOpt {
 				.Some(dc) => {

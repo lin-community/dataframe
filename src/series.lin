@@ -1,6 +1,5 @@
 //! Typed nullable columnar `Series` with explicit validity bitmaps.
 
-import core.math
 import core.mem
 import std.encoding
 
@@ -157,14 +156,14 @@ pub fun F64FromBits(bits: U64) -> F64 {
 
 pub fun IsF64NaN(v: F64) -> Bool {
 	let bits = F64ToBits(v)
-	let exp = bits >> IEEE754_F64_EXP_SHIFT & IEEE754_F64_EXP_MASK
+	let exp = (bits >> IEEE754_F64_EXP_SHIFT) & IEEE754_F64_EXP_MASK
 	let mant = bits & IEEE754_F64_MANT_MASK
 	exp == IEEE754_F64_EXP_MASK && mant != 0u64
 }
 
 pub fun IsF64Inf(v: F64) -> Bool {
 	let bits = F64ToBits(v)
-	let exp = bits >> IEEE754_F64_EXP_SHIFT & IEEE754_F64_EXP_MASK
+	let exp = (bits >> IEEE754_F64_EXP_SHIFT) & IEEE754_F64_EXP_MASK
 	let mant = bits & IEEE754_F64_MANT_MASK
 	exp == IEEE754_F64_EXP_MASK && mant == 0u64
 }
@@ -183,12 +182,20 @@ pub fun CompareBytes(a: List[U8], b: List[U8]) -> I64 {
 	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
 	var i: I64 = 0
 	for i < minLen {
-		if a[i] < b[i] { return -1 }
-		if a[i] > b[i] { return 1 }
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
 		i += 1
 	}
-	if a.Len() < b.Len() { return -1 }
-	if a.Len() > b.Len() { return 1 }
+	if a.Len() < b.Len() {
+		return -1
+	}
+	if a.Len() > b.Len() {
+		return 1
+	}
 	0
 }
 
@@ -198,12 +205,20 @@ pub fun CompareStrings(a: String, b: String) -> I64 {
 	for i < minLen {
 		let ba = a.ByteAt(i)
 		let bb = b.ByteAt(i)
-		if ba < bb { return -1 }
-		if ba > bb { return 1 }
+		if ba < bb {
+			return -1
+		}
+		if ba > bb {
+			return 1
+		}
 		i += 1
 	}
-	if a.Len() < b.Len() { return -1 }
-	if a.Len() > b.Len() { return 1 }
+	if a.Len() < b.Len() {
+		return -1
+	}
+	if a.Len() > b.Len() {
+		return 1
+	}
 	0
 }
 
@@ -212,9 +227,13 @@ pub fun BytesToHex(data: List[U8]) -> String {
 }
 
 pub fun FormatF64Clean(v: F64) -> String {
-	if IsF64NaN(v) { return "NaN" }
+	if IsF64NaN(v) {
+		return "NaN"
+	}
 	if IsF64Inf(v) {
-		if v < 0.0 { return "-Inf" }
+		if v < 0.0 {
+			return "-Inf"
+		}
 		return "Inf"
 	}
 	let sb = StringBuilder.New()

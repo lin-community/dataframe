@@ -12,7 +12,7 @@ const ALL_VALID_U64: U64 = 0x0101010101010101u64
 
 @Inline
 fun CanUseSimd128() -> Bool {
-	BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd) || BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42)
+	(BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd)) || (BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42))
 }
 
 @Inline
@@ -23,13 +23,21 @@ fun CanUseAvx2() -> Bool {
 /// Returns `true` iff every entry in `valid` is `true` (all-valid dense column).
 fun IsAllValidDense(valid: List[Bool]) -> Bool {
 	let n = valid.Len()
-	if n == 0 { return true }
-	if !valid[0] || !valid[n - 1] { return false }
-	if n <= 2 { return true }
+	if n == 0 {
+		return true
+	}
+	if !valid[0] || !valid[n - 1] {
+		return false
+	}
+	if n <= 2 {
+		return true
+	}
 	if SizeOf[Bool]() != 1 {
 		var i: I64 = 1
 		for i < n - 1 {
-			if !valid[i] { return false }
+			if !valid[i] {
+				return false
+			}
 			i += 1
 		}
 		return true
@@ -53,7 +61,7 @@ fun IsAllValidDense(valid: List[Bool]) -> Bool {
 				}
 			} else if n >= 16 {
 				// Align pointer to 8 bytes before word-at-a-time checking.
-				for i < n && (p + i) as USize & 7 as USize != 0 as USize {
+				for i < n && (((p + i) as USize) & (7 as USize)) != 0 as USize {
 					if p[i] != 1u8 {
 						allValid = false
 						break
@@ -66,7 +74,8 @@ fun IsAllValidDense(valid: List[Bool]) -> Bool {
 						let w1 = *((p + i + 8) as *U64)
 						let w2 = *((p + i + 16) as *U64)
 						let w3 = *((p + i + 24) as *U64)
-						if w0 ^ ALL_VALID_U64 | w1 ^ ALL_VALID_U64 | w2 ^ ALL_VALID_U64 | w3 ^ ALL_VALID_U64 != 0u64 {
+						if ((w0 ^ ALL_VALID_U64) | (w1 ^ ALL_VALID_U64) | (w2 ^ ALL_VALID_U64) |
+								(w3 ^ ALL_VALID_U64)) != 0u64 {
 							allValid = false
 							break
 						}
@@ -111,11 +120,7 @@ fun ScalarSumF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(acc)
-	} else {
-		.None
-	}
+	if found { .Some(acc) } else { .None }
 }
 
 fun ScalarMeanF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
@@ -152,11 +157,7 @@ fun ScalarMinF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(best)
-	} else {
-		.None
-	}
+	if found { .Some(best) } else { .None }
 }
 
 fun ScalarMaxF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
@@ -174,11 +175,7 @@ fun ScalarMaxF64(raw: List[F64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(best)
-	} else {
-		.None
-	}
+	if found { .Some(best) } else { .None }
 }
 
 fun ScalarMinF64Dense(raw: List[F64]) -> F64 {
@@ -221,11 +218,7 @@ fun ScalarSumI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(acc)
-	} else {
-		.None
-	}
+	if found { .Some(acc) } else { .None }
 }
 
 fun ScalarMeanI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
@@ -262,11 +255,7 @@ fun ScalarMinI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(best)
-	} else {
-		.None
-	}
+	if found { .Some(best) } else { .None }
 }
 
 fun ScalarMaxI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
@@ -284,11 +273,7 @@ fun ScalarMaxI64(raw: List[I64], valid: List[Bool]) -> ?F64 {
 		}
 		i += 1
 	}
-	if found {
-		.Some(best)
-	} else {
-		.None
-	}
+	if found { .Some(best) } else { .None }
 }
 
 // --- Dense F64 SIMD kernels ---
@@ -360,7 +345,9 @@ fun SimdSumF64Dense(raw: List[F64]) -> F64 {
 			}
 		}
 	}
-	if handled { return acc }
+	if handled {
+		return acc
+	}
 	var i: I64 = 0
 	for i < n {
 		acc += raw[i]
@@ -373,7 +360,9 @@ fun SimdMinF64Dense(raw: List[F64]) -> F64 {
 	let n = raw.Len()
 	let first = raw[0]
 	// Preserve exact scalar semantics: if element 0 is NaN, return it immediately.
-	if IsF64NaN(first) { return first }
+	if IsF64NaN(first) {
+		return first
+	}
 	var best = first
 	var handled = false
 	var sawNaN = false
@@ -454,6 +443,8 @@ fun SimdMinF64Dense(raw: List[F64]) -> F64 {
 			}
 		}
 	}
-	if !handled || sawNaN { return ScalarMinF64Dense(raw) }
+	if !handled || sawNaN {
+		return ScalarMinF64Dense(raw)
+	}
 	best
 }

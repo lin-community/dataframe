@@ -1,4 +1,10 @@
-fun BuildJoinedFrame(left: DataFrame, right: DataFrame, rightKey: String, leftRows: List[I64], rightRows: List[I64]) -> DataFrame ! DataFrameError {
+fun BuildJoinedFrame(
+	left: DataFrame,
+	right: DataFrame,
+	rightKey: String,
+	leftRows: List[I64],
+	rightRows: List[I64],
+) -> DataFrame ! DataFrameError {
 	let cols: List[Series] = []
 	let usedNames: Map[String, Bool] = [:]
 	for lc in left.columns {
@@ -6,7 +12,9 @@ fun BuildJoinedFrame(left: DataFrame, right: DataFrame, rightKey: String, leftRo
 		usedNames.Set(lc.name, true)
 	}
 	for rc in right.columns {
-		if rc.name == rightKey && usedNames.Has(rightKey) { continue }
+		if rc.name == rightKey && usedNames.Has(rightKey) {
+			continue
+		}
 		var outName = rc.name
 		for usedNames.Has(outName) {
 			outName = outName + "_right"
@@ -79,7 +87,11 @@ def GroupBy {
 		for sp in specs {
 			let srcCol = aggCols[spIdx]
 			spIdx += 1
-			let outName = if sp.alias.Len() > 0 { sp.alias } else { sp.column + "_" + sp.kind.ToString() }
+			let outName = if sp.alias.Len() > 0 {
+				sp.alias
+			} else {
+				sp.column + "_" + sp.kind.ToString()
+			}
 			let valid = srcCol.validity
 
 			match sp.kind {
@@ -127,7 +139,11 @@ def GroupBy {
 							for ri < rows.Len() {
 								let rowIdx = rows[ri]
 								if valid[rowIdx] {
-									acc += if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									acc += if isInt {
+										rawI[rowIdx] as F64
+									} else {
+										rawF[rowIdx]
+									}
 									found = true
 								}
 								ri += 1
@@ -165,7 +181,11 @@ def GroupBy {
 							for ri < rows.Len() {
 								let rowIdx = rows[ri]
 								if valid[rowIdx] {
-									acc += if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									acc += if isInt {
+										rawI[rowIdx] as F64
+									} else {
+										rawF[rowIdx]
+									}
 									cnt += 1
 								}
 								ri += 1
@@ -208,7 +228,11 @@ def GroupBy {
 							for ri < rows.Len() {
 								let rowIdx = rows[ri]
 								if valid[rowIdx] {
-									let v = if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									let v = if isInt {
+										rawI[rowIdx] as F64
+									} else {
+										rawF[rowIdx]
+									}
 									if !found || v < best {
 										best = v
 										found = true
@@ -249,7 +273,11 @@ def GroupBy {
 							for ri < rows.Len() {
 								let rowIdx = rows[ri]
 								if valid[rowIdx] {
-									let v = if isInt { rawI[rowIdx] as F64 } else { rawF[rowIdx] }
+									let v = if isInt {
+										rawI[rowIdx] as F64
+									} else {
+										rawF[rowIdx]
+									}
 									if !found || v > best {
 										best = v
 										found = true
@@ -309,7 +337,9 @@ fun AppendPaddedRight(sb: StringBuilder, text: String, width: I64) {
 
 // Characters that may appear in a formatted float; other delimiters never force CSV quoting.
 fun FloatDelimConflict(delim: U8) -> Bool {
-	delim == b'-' || delim == b'+' || delim == b'.' || delim == b'e' || delim == b'E' || delim == b'N' || delim == b'a' || delim == b'I' || delim == b'n' || delim == b'f' || delim >= b'0' && delim <= b'9'
+	delim == b'-' || delim == b'+' || delim == b'.' || delim == b'e' || delim == b'E' ||
+		delim == b'N' || delim == b'a' || delim == b'I' || delim == b'n' || delim == b'f' ||
+		(delim >= b'0' && delim <= b'9')
 }
 
 fun AppendCsvField(sb: StringBuilder, val: String, delim: U8) {
@@ -407,7 +437,9 @@ fun ParseCsvRows(input: String, delim: U8) -> List[List[String]] ! DataFrameErro
 				let start = pos
 				for pos < n {
 					let ch = input.ByteAt(pos)
-					if ch == delim || ch == b'\n' || ch == b'\r' { break }
+					if ch == delim || ch == b'\n' || ch == b'\r' {
+						break
+					}
 					pos += 1
 				}
 				row.Push(input.Slice(start, pos))

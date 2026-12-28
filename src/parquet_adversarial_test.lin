@@ -5,7 +5,13 @@ import lz4
 import std.testing
 import zstd_pure
 
-fun BuildSinglePageParquetWithHeaderSizes(codec: ParquetCompression, compBody: List[U8], declaredUncompSize: I32, rgDeclaredBytes: I64, numValues: I32) -> List[U8] {
+fun BuildSinglePageParquetWithHeaderSizes(
+	codec: ParquetCompression,
+	compBody: List[U8],
+	declaredUncompSize: I32,
+	rgDeclaredBytes: I64,
+	numValues: I32,
+) -> List[U8] {
 	let out: List[U8] = []
 	AppendMagicPar1(out)
 	let pageOffset = out.Len()
@@ -28,31 +34,34 @@ fun BuildSinglePageParquetWithHeaderSizes(codec: ParquetCompression, compBody: L
 	AppendBytes(out, compBody)
 
 	let totalComp = phBytes.Len() + compBody.Len()
-	let schema: List[ParquetSchemaElement] = [ParquetSchemaElement{
-		name: "schema"
-		hasType: false
-		physType: 0 as I32
-		typeLength: 0 as I32
-		hasRepetition: false
-		repetitionType: 0 as I32
-		hasNumChildren: true
-		numChildren: 1 as I32
-		hasConvertedType: false
-		convertedType: 0 as I32
-		isLogicalString: false
-	}, ParquetSchemaElement{
-		name: "v"
-		hasType: true
-		physType: PQ_TYPE_INT64
-		typeLength: 0 as I32
-		hasRepetition: true
-		repetitionType: PQ_REP_REQUIRED
-		hasNumChildren: false
-		numChildren: 0 as I32
-		hasConvertedType: false
-		convertedType: 0 as I32
-		isLogicalString: false
-	}]
+	let schema: List[ParquetSchemaElement] = [
+		ParquetSchemaElement{
+			name: "schema"
+			hasType: false
+			physType: 0 as I32
+			typeLength: 0 as I32
+			hasRepetition: false
+			repetitionType: 0 as I32
+			hasNumChildren: true
+			numChildren: 1 as I32
+			hasConvertedType: false
+			convertedType: 0 as I32
+			isLogicalString: false
+		},
+		ParquetSchemaElement{
+			name: "v"
+			hasType: true
+			physType: PQ_TYPE_INT64
+			typeLength: 0 as I32
+			hasRepetition: true
+			repetitionType: PQ_REP_REQUIRED
+			hasNumChildren: false
+			numChildren: 0 as I32
+			hasConvertedType: false
+			convertedType: 0 as I32
+			isLogicalString: false
+		},
+	]
 	let cm = ParquetColumnMetaData{
 		physType: PQ_TYPE_INT64
 		encodings: [PQ_ENC_PLAIN]
@@ -175,14 +184,42 @@ fun TestParquetBudgetExactBoundaryAndCorruptedDictionaryRejected(t: ^testing.Tes
 	let defRle = EncodeRleHybrid([1u32, 1u32, 1u32], 1)
 	let badIdxPayload: List[U8] = [3u8]
 	AppendBytes(badIdxPayload, EncodeRleHybrid([0u32, 5u32, 1u32], 3))
-	let badDictIdxPq = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_BYTE_ARRAY, true, true, .Zstd, dictBody, 2 as I32, defRle, badIdxPayload, 3 as I32, 0 as I32, PQ_ENC_RLE_DICTIONARY, true, false)
+	let badDictIdxPq = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_BYTE_ARRAY,
+		true,
+		true,
+		.Zstd,
+		dictBody,
+		2 as I32,
+		defRle,
+		badIdxPayload,
+		3 as I32,
+		0 as I32,
+		PQ_ENC_RLE_DICTIONARY,
+		true,
+		false,
+	)
 	match ReadParquet(badDictIdxPq) {
 		.Ok(_) => t.Assert(false)
 		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
 	}
 
 	// 3. RLE_DICTIONARY data page missing preceding DICTIONARY_PAGE
-	let missingDictPq = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_BYTE_ARRAY, true, true, .Uncompressed, [], 0 as I32, defRle, badIdxPayload, 3 as I32, 0 as I32, PQ_ENC_RLE_DICTIONARY, false, false)
+	let missingDictPq = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_BYTE_ARRAY,
+		true,
+		true,
+		.Uncompressed,
+		[],
+		0 as I32,
+		defRle,
+		badIdxPayload,
+		3 as I32,
+		0 as I32,
+		PQ_ENC_RLE_DICTIONARY,
+		false,
+		false,
+	)
 	match ReadParquet(missingDictPq) {
 		.Ok(_) => t.Assert(false)
 		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
@@ -190,7 +227,21 @@ fun TestParquetBudgetExactBoundaryAndCorruptedDictionaryRejected(t: ^testing.Tes
 
 	// 4. Invalid RLE_DICTIONARY bitWidth (> 32)
 	let badBwPayload: List[U8] = [33u8, 0u8, 0u8]
-	let badBwPq = BuildSyntheticV2AndLegacyParquet(PQ_TYPE_BYTE_ARRAY, true, true, .Uncompressed, dictBody, 2 as I32, defRle, badBwPayload, 3 as I32, 0 as I32, PQ_ENC_RLE_DICTIONARY, false, false)
+	let badBwPq = BuildSyntheticV2AndLegacyParquet(
+		PQ_TYPE_BYTE_ARRAY,
+		true,
+		true,
+		.Uncompressed,
+		dictBody,
+		2 as I32,
+		defRle,
+		badBwPayload,
+		3 as I32,
+		0 as I32,
+		PQ_ENC_RLE_DICTIONARY,
+		false,
+		false,
+	)
 	match ReadParquet(badBwPq) {
 		.Ok(_) => t.Assert(false)
 		.Err(e) => t.Equal(e.kind.ToString(), "parquet error")
@@ -244,50 +295,57 @@ fun TestParquetBudgetExactBoundaryAndCorruptedDictionaryRejected(t: ^testing.Tes
 	let v2ChunkLen = outBadV2.Len() - v2Off
 	let badFm = ParquetFileMetaData{
 		version: 2 as I32
-		schema: [ParquetSchemaElement{
-			name: "schema"
-			hasType: false
-			physType: 0 as I32
-			typeLength: 0 as I32
-			hasRepetition: false
-			repetitionType: 0 as I32
-			hasNumChildren: true
-			numChildren: 1 as I32
-			hasConvertedType: false
-			convertedType: 0 as I32
-			isLogicalString: false
-		}, ParquetSchemaElement{
-			name: "c"
-			hasType: true
-			physType: PQ_TYPE_INT64
-			typeLength: 0 as I32
-			hasRepetition: true
-			repetitionType: PQ_REP_OPTIONAL
-			hasNumChildren: false
-			numChildren: 0 as I32
-			hasConvertedType: false
-			convertedType: 0 as I32
-			isLogicalString: false
-		}]
+		schema: [
+			ParquetSchemaElement{
+				name: "schema"
+				hasType: false
+				physType: 0 as I32
+				typeLength: 0 as I32
+				hasRepetition: false
+				repetitionType: 0 as I32
+				hasNumChildren: true
+				numChildren: 1 as I32
+				hasConvertedType: false
+				convertedType: 0 as I32
+				isLogicalString: false
+			},
+			ParquetSchemaElement{
+				name: "c"
+				hasType: true
+				physType: PQ_TYPE_INT64
+				typeLength: 0 as I32
+				hasRepetition: true
+				repetitionType: PQ_REP_OPTIONAL
+				hasNumChildren: false
+				numChildren: 0 as I32
+				hasConvertedType: false
+				convertedType: 0 as I32
+				isLogicalString: false
+			},
+		]
 		numRows: 2
-		rowGroups: [ParquetRowGroup{
-			columns: [ParquetColumnChunk{
-				fileOffset: v2Off
-				hasMetaData: true
-				metaData: ParquetColumnMetaData{
-					physType: PQ_TYPE_INT64
-					encodings: [PQ_ENC_PLAIN]
-					pathInSchema: ["c"]
-					codec: 0 as I32
-					numValues: 2
-					totalUncompressedSize: v2ChunkLen
-					totalCompressedSize: v2ChunkLen
-					dataPageOffset: v2Off
-				}
-			}]
-			totalByteSize: v2ChunkLen
-			numRows: 2
-		}]
+		rowGroups: [
+			ParquetRowGroup{
+				columns: [
+					ParquetColumnChunk{
+						fileOffset: v2Off
+						hasMetaData: true
+						metaData: ParquetColumnMetaData{
+							physType: PQ_TYPE_INT64
+							encodings: [PQ_ENC_PLAIN]
+							pathInSchema: ["c"]
+							codec: 0 as I32
+							numValues: 2
+							totalUncompressedSize: v2ChunkLen
+							totalCompressedSize: v2ChunkLen
+							dataPageOffset: v2Off
+						}
+					},
+				]
+				totalByteSize: v2ChunkLen
+				numRows: 2
+			},
+		]
 		createdBy: "bad-v2"
 	}
 	var bfw = ThriftWriter.New()

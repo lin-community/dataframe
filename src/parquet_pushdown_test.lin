@@ -33,7 +33,13 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 		i += 1
 	}
 
-	let df = match DataFrame.New([Series.FromInt64("id", ids), Series.FromFloat64("score", scores), Series.FromUtf8("tag", tags), Series.FromOptInt64("opt_col", optVals), Series.FromBool("flag", flags)]) {
+	let df = match DataFrame.New([
+		Series.FromInt64("id", ids),
+		Series.FromFloat64("score", scores),
+		Series.FromUtf8("tag", tags),
+		Series.FromOptInt64("opt_col", optVals),
+		Series.FromBool("flag", flags),
+	]) {
 		.Ok(d) => d
 		.Err(_) => {
 			t.Assert(false)
@@ -82,7 +88,10 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 	t.Equal(resEq.frame.NumRows(), 100)
 
 	// 2. Range AND: id >= 150 AND id < 300 -> keeps RG1 + RG2 (skips 3 of 5)
-	let resRange = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.GtEq("id", .Int64(150)), ParquetPredicate.Lt("id", .Int64(300))])) {
+	let resRange = match DataFrame.FromParquetWithStats(
+		pq,
+		ParquetReadOptions.WithPredicates([ParquetPredicate.GtEq("id", .Int64(150)), ParquetPredicate.Lt("id", .Int64(300))]),
+	) {
 		.Ok(r) => r
 		.Err(_) => {
 			t.Assert(false)
@@ -94,7 +103,10 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 	t.Equal(resRange.frame.NumRows(), 200)
 
 	// 3. String predicate on non-projected column: tag == "grp-4", project only ["id"]
-	let resStr = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.ProjectWithPredicates(["id"], [ParquetPredicate.Eq("tag", .Utf8("grp-4"))])) {
+	let resStr = match DataFrame.FromParquetWithStats(
+		pq,
+		ParquetReadOptions.ProjectWithPredicates(["id"], [ParquetPredicate.Eq("tag", .Utf8("grp-4"))]),
+	) {
 		.Ok(r) => r
 		.Err(_) => {
 			t.Assert(false)
@@ -106,7 +118,10 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 	t.Equal(resStr.frame.NumRows(), 100)
 
 	// 4. NotEq on constant tag "grp-0" skips RG0 only
-	let resNeq = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.NotEq("tag", .Utf8("grp-0"))])) {
+	let resNeq = match DataFrame.FromParquetWithStats(
+		pq,
+		ParquetReadOptions.WithPredicates([ParquetPredicate.NotEq("tag", .Utf8("grp-0"))]),
+	) {
 		.Ok(r) => r
 		.Err(_) => {
 			t.Assert(false)
@@ -150,7 +165,10 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 	t.Equal(resBool.stats.readRowGroups, 2)
 
 	// 8. Disjoint range skips ALL 5 RowGroups -> empty DataFrame with full schema
-	let resEmpty = match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Gt("score", .Float64(999.0))])) {
+	let resEmpty = match DataFrame.FromParquetWithStats(
+		pq,
+		ParquetReadOptions.WithPredicates([ParquetPredicate.Gt("score", .Float64(999.0))]),
+	) {
 		.Ok(r) => r
 		.Err(_) => {
 			t.Assert(false)
@@ -162,7 +180,10 @@ fun TestParquetStatisticsAndPredicatePushdownSkip(t: ^testing.Test) {
 	t.Equal(resEmpty.frame.NumCols(), 5)
 
 	// 9. Unknown predicate column fails cleanly with ColumnNotFound
-	match DataFrame.FromParquetWithStats(pq, ParquetReadOptions.WithPredicates([ParquetPredicate.Eq("does_not_exist", .Int64(1))])) {
+	match DataFrame.FromParquetWithStats(
+		pq,
+		ParquetReadOptions.WithPredicates([ParquetPredicate.Eq("does_not_exist", .Int64(1))]),
+	) {
 		.Ok(_) => t.Assert(false)
 		.Err(e) => t.Equal(e.kind.ToString(), "column not found")
 	}

@@ -1,6 +1,4 @@
 import core.math
-import core.mem
-import std.encoding
 
 def Series {
 	fun AppendKeyString(self, idx: I64, sb: StringBuilder) {

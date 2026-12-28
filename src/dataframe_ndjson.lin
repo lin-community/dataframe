@@ -5,7 +5,9 @@ fun InferColumnSeries(name: String, raw: List[String]) -> Series {
 	var nonNullCount: I64 = 0
 
 	for s in raw {
-		if IsNullToken(s) { continue }
+		if IsNullToken(s) {
+			continue
+		}
 		nonNullCount += 1
 		if allBool {
 			if let .None = TryParseBool(s) {
@@ -24,10 +26,18 @@ fun InferColumnSeries(name: String, raw: List[String]) -> Series {
 		}
 	}
 
-	if nonNullCount == 0 { return BuildUtf8ColumnFromCsv(name, raw) }
-	if allBool { return BuildBoolColumnFromCsv(name, raw) }
-	if allInt { return BuildInt64ColumnFromCsv(name, raw) }
-	if allFloat { return BuildFloat64ColumnFromCsv(name, raw) }
+	if nonNullCount == 0 {
+		return BuildUtf8ColumnFromCsv(name, raw)
+	}
+	if allBool {
+		return BuildBoolColumnFromCsv(name, raw)
+	}
+	if allInt {
+		return BuildInt64ColumnFromCsv(name, raw)
+	}
+	if allFloat {
+		return BuildFloat64ColumnFromCsv(name, raw)
+	}
 	BuildUtf8ColumnFromCsv(name, raw)
 }
 
@@ -47,9 +57,9 @@ fun AppendJsonString(sb: StringBuilder, s: String) {
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'"' {
-			sb.Append("\\\"")
+			sb.Append(#"\""#)
 		} else if b == b'\\' {
-			sb.Append("\\\\")
+			sb.Append(#"\\"#)
 		} else if b == b'\n' {
 			sb.Append("\\n")
 		} else if b == b'\r' {
@@ -58,7 +68,7 @@ fun AppendJsonString(sb: StringBuilder, s: String) {
 			sb.Append("\\t")
 		} else if b < 0x20u8 {
 			sb.Append("\\u00")
-			sb.AppendByte(HexNibble(b >> 4u8 & 0x0Fu8))
+			sb.AppendByte(HexNibble((b >> 4u8) & 0x0Fu8))
 			sb.AppendByte(HexNibble(b & 0x0Fu8))
 		} else {
 			sb.AppendByte(b)
@@ -128,7 +138,9 @@ def NdJsonParser {
 					self.pos += 4
 					if cp >= 0xD800 && cp <= 0xDBFF {
 						// High surrogate must be followed by a \uXXXX low surrogate; combine to a Unicode scalar.
-						if self.pos + 6 > self.src.Len() || self.src.ByteAt(self.pos) != b'\\' || self.src.ByteAt(self.pos + 1) != b'u' {
+						if self.pos + 6 > self.src.Len() ||
+								self.src.ByteAt(self.pos) != b'\\' ||
+								self.src.ByteAt(self.pos + 1) != b'u' {
 							return .Err(DataFrameError.ParseError("ndjson: unpaired UTF-16 high surrogate in \\u escape"))
 						}
 						let low = try ParseHex4(self.src.Slice(self.pos + 2, self.pos + 6))
@@ -136,7 +148,7 @@ def NdJsonParser {
 							return .Err(DataFrameError.ParseError("ndjson: invalid UTF-16 low surrogate in \\u escape"))
 						}
 						self.pos += 6
-						let combined = 0x10000 + (cp - 0xD800 << 10) + (low - 0xDC00)
+						let combined = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
 						AppendUtf8CodePoint(sb, combined)
 					} else if cp >= 0xDC00 && cp <= 0xDFFF {
 						return .Err(DataFrameError.ParseError("ndjson: unpaired UTF-16 low surrogate in \\u escape"))
@@ -185,7 +197,7 @@ def NdJsonParser {
 			}
 			return .Err(DataFrameError.ParseError("ndjson: invalid literal"))
 		}
-		if b == b'-' || b >= b'0' && b <= b'9' {
+		if b == b'-' || (b >= b'0' && b <= b'9') {
 			let start = self.pos
 			var isFloat = false
 			if self.src.ByteAt(self.pos) == b'-' {
@@ -272,15 +284,17 @@ fun ParseHex4(s: String) -> I64 ! DataFrameError {
 		} else if b >= b'A' && b <= b'F' {
 			v = 10 + (b - b'A') as I64
 		}
-		if v < 0 { return .Err(DataFrameError.ParseError("ndjson: invalid hex digit")) }
-		acc = acc << 4 | v
+		if v < 0 {
+			return .Err(DataFrameError.ParseError("ndjson: invalid hex digit"))
+		}
+		acc = (acc << 4) | v
 		i += 1
 	}
 	.Ok(acc)
 }
 
 fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
-	if cp < 0 || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+	if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
 		// Defensive fallback: never emit invalid UTF-8 (surrogates / out-of-range scalar).
 		sb.AppendByte(0xEFu8)
 		sb.AppendByte(0xBFu8)
@@ -288,17 +302,17 @@ fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
 	} else if cp < 0x80 {
 		sb.AppendByte(cp as U8)
 	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	}
 }
 
@@ -334,7 +348,9 @@ fun ParseJsonLinesToDataFrame(input: String) -> DataFrame ! DataFrameError {
 		i += 1
 	}
 
-	if rowMaps.Len() == 0 { return .Ok(DataFrame.Empty()) }
+	if rowMaps.Len() == 0 {
+		return .Ok(DataFrame.Empty())
+	}
 
 	let cols: List[Series] = []
 	for colName in colOrder {

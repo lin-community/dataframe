@@ -20,15 +20,15 @@ pub const THRIFT_STRUCT: U8 = 12u8
 pub fun ZigZagEncode32(n: I32) -> U32 {
 	let u = n as U32
 	let sign = if n < 0 as I32 { 0xFFFFFFFFu32 } else { 0u32 }
-	u << 1u32 ^ sign
+	(u << 1u32) ^ sign
 }
 
 /// Decodes a ZigZag-encoded 32-bit unsigned integer back to signed `I32`.
 pub fun ZigZagDecode32(u: U32) -> I32 {
-	if u & 1u32 == 0u32 {
+	if (u & 1u32) == 0u32 {
 		(u >> 1u32) as I32
 	} else {
-		(u >> 1u32 ^ 0xFFFFFFFFu32) as I32
+		((u >> 1u32) ^ 0xFFFFFFFFu32) as I32
 	}
 }
 
@@ -36,15 +36,15 @@ pub fun ZigZagDecode32(u: U32) -> I32 {
 pub fun ZigZagEncode64(n: I64) -> U64 {
 	let u = n as U64
 	let sign = if n < 0 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
-	u << 1u64 ^ sign
+	(u << 1u64) ^ sign
 }
 
 /// Decodes a ZigZag-encoded 64-bit unsigned integer back to signed `I64`.
 pub fun ZigZagDecode64(u: U64) -> I64 {
-	if u & 1u64 == 0u64 {
+	if (u & 1u64) == 0u64 {
 		(u >> 1u64) as I64
 	} else {
-		(u >> 1u64 ^ 0xFFFFFFFFFFFFFFFFu64) as I64
+		((u >> 1u64) ^ 0xFFFFFFFFFFFFFFFFu64) as I64
 	}
 }
 
@@ -52,7 +52,7 @@ pub fun ZigZagDecode64(u: U64) -> I64 {
 pub fun AppendVarint32(buf: List[U8], val: U32) {
 	var v = val
 	for v >= 0x80u32 {
-		buf.Push((v & 0x7Fu32 | 0x80u32) as U8)
+		buf.Push(((v & 0x7Fu32) | 0x80u32) as U8)
 		v = v >> 7u32
 	}
 	buf.Push((v & 0x7Fu32) as U8)
@@ -62,7 +62,7 @@ pub fun AppendVarint32(buf: List[U8], val: U32) {
 pub fun AppendVarint64(buf: List[U8], val: U64) {
 	var v = val
 	for v >= 0x80u64 {
-		buf.Push((v & 0x7Fu64 | 0x80u64) as U8)
+		buf.Push(((v & 0x7Fu64) | 0x80u64) as U8)
 		v = v >> 7u64
 	}
 	buf.Push((v & 0x7Fu64) as U8)
@@ -128,7 +128,7 @@ def ThriftWriter {
 	pub fun WriteFieldHeader(var self, fieldId: I16, fieldType: U8) {
 		let delta = fieldId as I32 - self.lastFieldId as I32
 		if delta > 0 as I32 && delta <= 15 as I32 {
-			self.buf.Push(delta as U8 << 4u8 | fieldType & 0x0Fu8)
+			self.buf.Push(((delta as U8) << 4u8) | (fieldType & 0x0Fu8))
 		} else {
 			self.buf.Push(fieldType & 0x0Fu8)
 			AppendVarint32(self.buf, ZigZagEncode32(fieldId as I32))
@@ -137,7 +137,11 @@ def ThriftWriter {
 	}
 
 	pub fun WriteBoolField(var self, fieldId: I16, val: Bool) {
-		let ft = if val { THRIFT_BOOL_TRUE } else { THRIFT_BOOL_FALSE }
+		let ft = if val {
+			THRIFT_BOOL_TRUE
+		} else {
+			THRIFT_BOOL_FALSE
+		}
 		self.WriteFieldHeader(fieldId, ft)
 	}
 
@@ -188,9 +192,9 @@ def ThriftWriter {
 
 	pub fun WriteListHeader(var self, elemType: U8, size: I64) {
 		if size < 15 {
-			self.buf.Push(size as U8 << 4u8 | elemType & 0x0Fu8)
+			self.buf.Push(((size as U8) << 4u8) | (elemType & 0x0Fu8))
 		} else {
-			self.buf.Push(0xF0u8 | elemType & 0x0Fu8)
+			self.buf.Push(0xF0u8 | (elemType & 0x0Fu8))
 			AppendVarint32(self.buf, size as U32)
 		}
 	}
@@ -310,8 +314,10 @@ def ThriftReader {
 				return .Err(DataFrameError.ThriftError("varint64 overflow"))
 			}
 			let b = try self.ReadByteRaw()
-			result = result | (b & 0x7Fu8) as U64 << shift
-			if b & 0x80u8 == 0u8 { return .Ok(result) }
+			result = result | (((b & 0x7Fu8) as U64) << shift)
+			if (b & 0x80u8) == 0u8 {
+				return .Ok(result)
+			}
 			shift += 7u64
 		}
 		.Err(DataFrameError.ThriftError("varint64 decode failed"))
@@ -339,7 +345,7 @@ def ThriftReader {
 			return .Ok(ThriftFieldHeader{ stop: true; fieldId: 0 as I16; fieldType: THRIFT_STOP })
 		}
 		let fieldType = b & 0x0Fu8
-		let delta = (b >> 4u8 & 0x0Fu8) as I16
+		let delta = ((b >> 4u8) & 0x0Fu8) as I16
 		var fieldId: I16 = 0 as I16
 		if delta == 0 as I16 {
 			let zz = try self.ReadVarint32()
@@ -411,7 +417,7 @@ def ThriftReader {
 	pub fun ReadListHeader(var self) -> ThriftListHeader ! DataFrameError {
 		let b = try self.ReadByteRaw()
 		let elemType = b & 0x0Fu8
-		let hi = b >> 4u8 & 0x0Fu8
+		let hi = (b >> 4u8) & 0x0Fu8
 		var size: I64 = hi as I64
 		if hi == 15u8 {
 			let big = try self.ReadVarint32()
@@ -426,7 +432,7 @@ def ThriftReader {
 			return .Ok(ThriftMapHeader{ keyType: 0u8; valType: 0u8; size: 0 })
 		}
 		let kv = try self.ReadByteRaw()
-		.Ok(ThriftMapHeader{ keyType: kv >> 4u8 & 0x0Fu8; valType: kv & 0x0Fu8; size: size })
+		.Ok(ThriftMapHeader{ keyType: (kv >> 4u8) & 0x0Fu8; valType: kv & 0x0Fu8; size: size })
 	}
 
 	/// Recursively skips a field value of `fieldType` (for forward-compatible Thrift struct decoding).
@@ -500,7 +506,9 @@ def ThriftReader {
 				self.BeginStruct()
 				for {
 					let fh = try self.ReadFieldHeader()
-					if fh.stop { break }
+					if fh.stop {
+						break
+					}
 					try self.SkipDepth(fh.fieldType, depth + 1)
 				}
 				self.EndStruct()
