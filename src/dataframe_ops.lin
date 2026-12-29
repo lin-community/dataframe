@@ -231,14 +231,7 @@ def DataFrame {
 	// intermediate and a second row-index indirection pass. Caller validates mask length.
 	fun FilterMaskUnchecked(self, mask: List[Bool]) -> DataFrame {
 		let next: List[Series] = List[Series].WithCapacity(self.columns.Len())
-		var kept: I64 = 0
-		var m: I64 = 0
-		for m < mask.Len() {
-			if mask[m] {
-				kept += 1
-			}
-			m += 1
-		}
+		let kept = CountMaskTrueFast(mask)
 		var rows: I64 = 0
 		var i: I64 = 0
 		for i < self.columns.Len() {
@@ -250,6 +243,15 @@ def DataFrame {
 			i += 1
 		}
 		DataFrame{ columns: next; colIndex: self.colIndex; numRows: rows }
+	}
+
+	/// Zero-allocation extraction of row indices matching `mask` into caller-owned `out`.
+	pub fun FilterIndicesInto(self, mask: List[Bool], out: List[I64]) -> Unit ! DataFrameError {
+		if mask.Len() != self.numRows {
+			return .Err(DataFrameError.LengthMismatch("filter mask length does not match DataFrame row count"))
+		}
+		FilterMaskIndicesInto(mask, out)
+		.Ok(.())
 	}
 
 	/// Filters rows keeping those for which `pred(self, rowIdx)` returns `true`.
@@ -318,48 +320,7 @@ def DataFrame {
 	/// Null keys do not match.
 
 	pub fun InnerJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
-		let lCol = try self.Column(leftKey)
-		let rCol = try right.Column(rightKey)
-		if !SameDataType(lCol.dtype, rCol.dtype) {
-			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
-		}
-
-		// Build hash map from right key -> list of right row indices
-		let rIndex: Map[String, List[I64]] = [:]
-		var rr: I64 = 0
-		for rr < right.numRows {
-			if !rCol.IsNull(rr) {
-				let k = rCol.KeyString(rr)
-				match rIndex.Get(k) {
-					.Some(bucket) => {
-						bucket.Push(rr)
-					}
-					.None => {
-						let bucket: List[I64] = [rr]
-						rIndex.Set(k, bucket)
-					}
-				}
-			}
-			rr += 1
-		}
-
-		let leftRows: List[I64] = []
-		let rightRows: List[I64] = []
-		var lr: I64 = 0
-		for lr < self.numRows {
-			if !lCol.IsNull(lr) {
-				let k = lCol.KeyString(lr)
-				if let .Some(matches) = rIndex.Get(k) {
-					for mr in matches {
-						leftRows.Push(lr)
-						rightRows.Push(mr)
-					}
-				}
-			}
-			lr += 1
-		}
-
-		BuildJoinedFrame(self, right, rightKey, leftRows, rightRows)
+		FastHashJoin(self, right, leftKey, rightKey, false)
 	}
 
 	/// Performs a left outer equi-join with `right` on shared column `onCol`.
@@ -372,56 +333,7 @@ def DataFrame {
 	/// Unmatched left rows (including null keys) receive null values in all right columns.
 
 	pub fun LeftJoinOn(self, right: DataFrame, leftKey: String, rightKey: String) -> DataFrame ! DataFrameError {
-		let lCol = try self.Column(leftKey)
-		let rCol = try right.Column(rightKey)
-		if !SameDataType(lCol.dtype, rCol.dtype) {
-			return .Err(DataFrameError.TypeMismatch("join key types do not match"))
-		}
-
-		let rIndex: Map[String, List[I64]] = [:]
-		var rr: I64 = 0
-		for rr < right.numRows {
-			if !rCol.IsNull(rr) {
-				let k = rCol.KeyString(rr)
-				match rIndex.Get(k) {
-					.Some(bucket) => {
-						bucket.Push(rr)
-					}
-					.None => {
-						let bucket: List[I64] = [rr]
-						rIndex.Set(k, bucket)
-					}
-				}
-			}
-			rr += 1
-		}
-
-		let leftRows: List[I64] = []
-		let rightRows: List[I64] = []
-		var lr: I64 = 0
-		for lr < self.numRows {
-			if !lCol.IsNull(lr) {
-				let k = lCol.KeyString(lr)
-				match rIndex.Get(k) {
-					.Some(matches) => {
-						for mr in matches {
-							leftRows.Push(lr)
-							rightRows.Push(mr)
-						}
-					}
-					.None => {
-						leftRows.Push(lr)
-						rightRows.Push(-1)
-					}
-				}
-			} else {
-				leftRows.Push(lr)
-				rightRows.Push(-1)
-			}
-			lr += 1
-		}
-
-		BuildJoinedFrame(self, right, rightKey, leftRows, rightRows)
+		FastHashJoin(self, right, leftKey, rightKey, true)
 	}
 
 	/// Computes summary statistics (`count`, `nulls`, `mean`, `std`, `min`, `max`) for all numeric columns.

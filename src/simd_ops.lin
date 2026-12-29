@@ -1,0 +1,581 @@
+//! SIMD and `@NoGC` raw-pointer kernels for `Series` variance (`Std`), mask counting/filtering,
+//! dense `Take`, and `U8x16` CSV delimiter/quote/newline scanning.
+
+import core.bits
+import core.mem
+import core.simd
+
+/// SIMD dense sum of squared deviations `sum((raw[i] - mu)^2)` for `Series.Std()`.
+fun SimdSumSqDiffF64Dense(raw: List[F64], mu: F64) -> F64 {
+	let n = raw.Len()
+	if n == 0 {
+		return 0.0
+	}
+	var acc: F64 = 0.0
+	var handled = false
+	let s = raw.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len()`; all SIMD loads check `n - i >= 8/4/2` and scalar tail stays in `[0, n)`.
+		unsafe {
+			let p = s.AsPtr()
+			var i: I64 = 0
+			if CanUseAvx2() {
+				let vmu = simd.F64x4.Splat(mu)
+				var acc0 = simd.F64x4.Zero()
+				var acc1 = simd.F64x4.Zero()
+				for n - i >= 8 {
+					let d0 = simd.F64x4.Load(p + i).Sub(vmu)
+					let d1 = simd.F64x4.Load(p + i + 4).Sub(vmu)
+					acc0 = d0.Fma(d0, acc0)
+					acc1 = d1.Fma(d1, acc1)
+					i += 8
+				}
+				for n - i >= 4 {
+					let d0 = simd.F64x4.Load(p + i).Sub(vmu)
+					acc0 = d0.Fma(d0, acc0)
+					i += 4
+				}
+				let comb = acc0.Add(acc1)
+				acc = comb.lo.Add(comb.hi).Sum()
+				for i < n {
+					let d = *(p + i) - mu
+					acc += d * d
+					i += 1
+				}
+				handled = true
+			} else if CanUseSimd128() {
+				let vmu = simd.F64x2.Splat(mu)
+				var a0 = simd.F64x2.Zero()
+				var a1 = simd.F64x2.Zero()
+				var a2 = simd.F64x2.Zero()
+				var a3 = simd.F64x2.Zero()
+				for n - i >= 8 {
+					let d0 = simd.F64x2.Load(p + i).Sub(vmu)
+					let d1 = simd.F64x2.Load(p + i + 2).Sub(vmu)
+					let d2 = simd.F64x2.Load(p + i + 4).Sub(vmu)
+					let d3 = simd.F64x2.Load(p + i + 6).Sub(vmu)
+					a0 = d0.Fma(d0, a0)
+					a1 = d1.Fma(d1, a1)
+					a2 = d2.Fma(d2, a2)
+					a3 = d3.Fma(d3, a3)
+					i += 8
+				}
+				for n - i >= 4 {
+					let d0 = simd.F64x2.Load(p + i).Sub(vmu)
+					let d1 = simd.F64x2.Load(p + i + 2).Sub(vmu)
+					a0 = d0.Fma(d0, a0)
+					a1 = d1.Fma(d1, a1)
+					i += 4
+				}
+				if n - i >= 2 {
+					let d0 = simd.F64x2.Load(p + i).Sub(vmu)
+					a0 = d0.Fma(d0, a0)
+					i += 2
+				}
+				acc = a0.Add(a1).Add(a2.Add(a3)).Sum()
+				for i < n {
+					let d = *(p + i) - mu
+					acc += d * d
+					i += 1
+				}
+				handled = true
+			}
+		}
+	}
+	if handled {
+		return acc
+	}
+	var i: I64 = 0
+	for i < n {
+		let d = raw[i] - mu
+		acc += d * d
+		i += 1
+	}
+	acc
+}
+
+/// Counts `true` entries in a `List[Bool]` using 8-byte SWAR accumulation (zero allocations).
+fun CountMaskTrueFast(mask: List[Bool]) -> I64 {
+	let n = mask.Len()
+	if n == 0 {
+		return 0
+	}
+	if SizeOf[Bool]() != 1 || n < 16 {
+		var kept: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			if mask[i] {
+				kept += 1
+			}
+			i += 1
+		}
+		return kept
+	}
+	var total: I64 = 0
+	let s = mask.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with `n == s.Len() >= 16` and `SizeOf[Bool]() == 1`; aligned 8-byte reads stay in `[0, n)`.
+		unsafe {
+			let p = s.AsPtr() as *U8
+			var i: I64 = 0
+			for i < n && (((p + i) as USize) & (7 as USize)) != 0 as USize {
+				if *(p + i) != 0u8 {
+					total += 1
+				}
+				i += 1
+			}
+			let mask01: U64 = 0x0101010101010101u64
+			for n - i >= 8 {
+				var chunk: U64 = 0u64
+				var rounds: I64 = 0
+				for n - i >= 8 && rounds < 255 {
+					let w = *((p + i) as *U64)
+					chunk += w & mask01
+					i += 8
+					rounds += 1
+				}
+				// Horizontal sum of 8 byte lanes (each <= 255, total <= 2040 <= 65535):
+				let p16 = (chunk & 0x00FF00FF00FF00FFu64) + ((chunk >> 8u64) & 0x00FF00FF00FF00FFu64)
+				let sum8 = (((p16 * 0x0001000100010001u64) >> 48u64) & 0xFFFFu64) as I64
+				total += sum8
+			}
+			for i < n {
+				if *(p + i) != 0u8 {
+					total += 1
+				}
+				i += 1
+			}
+		}
+	}
+	total
+}
+
+/// Zero-allocation extraction of kept row indices where `mask[i] == true` into caller-owned `out`.
+pub fun FilterMaskIndicesInto(mask: List[Bool], out: List[I64]) {
+	out.Clear()
+	let n = mask.Len()
+	if n == 0 {
+		return
+	}
+	let kept = CountMaskTrueFast(mask)
+	if kept == 0 {
+		return
+	}
+	out.Reserve(kept)
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 0
+		for i < n {
+			if mask[i] {
+				out.Push(i)
+			}
+			i += 1
+		}
+		return
+	}
+	// SAFETY: `out` reserved `kept` slots; exact count `kept` is written below before returning.
+	unsafe {
+		out.SetLen(kept)
+	}
+	let ms = mask.AsSlice()
+	fixed (ms, out) {
+		// SAFETY: `ms` has length `n`, `out` has length `kept`, and exactly `kept` elements in `ms` are non-zero.
+		unsafe {
+			let pm = ms.AsPtr() as *U8
+			let po = out.AsPtr()
+			var pos: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				if *(pm + i) != 0u8 {
+					*(po + pos) = i
+					pos += 1
+				}
+				i += 1
+			}
+		}
+	}
+}
+
+/// Fast `@NoGC`-style raw-pointer mask gather for `Int64` columns (with dense-source fast path).
+fun FilterMaskInt64Fast(name: String, src: List[I64], srcValid: List[Bool], mask: List[Bool], kept: I64) -> Series {
+	let n = srcValid.Len()
+	if kept == 0 {
+		return SeriesFromInt64Raw(name, [], [])
+	}
+	let dense = IsAllValidDense(srcValid)
+	let d = List[I64].WithCapacity(kept)
+	let valid = if dense {
+		MakeAllValid(kept)
+	} else {
+		List[Bool].WithCapacity(kept)
+	}
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 0
+		for i < n {
+			if mask[i] {
+				let ok = srcValid[i]
+				if !dense {
+					valid.Push(ok)
+				}
+				d.Push(if ok { src[i] } else { 0 })
+			}
+			i += 1
+		}
+		return SeriesFromInt64Raw(name, d, valid)
+	}
+	// SAFETY: `d` (and `valid` when `!dense`) reserved `kept` slots; all `kept` entries are written below.
+	unsafe {
+		d.SetLen(kept)
+		if !dense {
+			valid.SetLen(kept)
+		}
+	}
+	let srcS = src.AsSlice()
+	let svS = srcValid.AsSlice()
+	let mS = mask.AsSlice()
+	fixed (srcS, svS, mS, d, valid) {
+		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, and `mS` has exactly `kept` true entries.
+		unsafe {
+			let ps = srcS.AsPtr()
+			let psv = svS.AsPtr() as *U8
+			let pm = mS.AsPtr() as *U8
+			let pd = d.AsPtr()
+			let pv = valid.AsPtr() as *U8
+			var outPos: I64 = 0
+			var i: I64 = 0
+			if dense {
+				for n - i >= 8 {
+					let w = *((pm + i) as *U64)
+					if w == 0u64 {
+						i += 8
+						continue
+					}
+					if w == ALL_VALID_U64 {
+						mem.Copy((pd + outPos) as *U8, (ps + i) as *U8, 64)
+						outPos += 8
+						i += 8
+						continue
+					}
+					var k: I64 = 0
+					for k < 8 {
+						if *(pm + i + k) != 0u8 {
+							*(pd + outPos) = *(ps + i + k)
+							outPos += 1
+						}
+						k += 1
+					}
+					i += 8
+				}
+				for i < n {
+					if *(pm + i) != 0u8 {
+						*(pd + outPos) = *(ps + i)
+						outPos += 1
+					}
+					i += 1
+				}
+			} else {
+				for i < n {
+					if *(pm + i) != 0u8 {
+						let ok = *(psv + i)
+						*(pv + outPos) = ok
+						*(pd + outPos) = if ok != 0u8 { *(ps + i) } else { 0 }
+						outPos += 1
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	SeriesFromInt64Raw(name, d, valid)
+}
+
+/// Fast raw-pointer mask gather for `Float64` columns (with dense-source fast path).
+fun FilterMaskFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], mask: List[Bool], kept: I64) -> Series {
+	let n = srcValid.Len()
+	if kept == 0 {
+		return SeriesFromFloat64Raw(name, [], [])
+	}
+	let dense = IsAllValidDense(srcValid)
+	let d = List[F64].WithCapacity(kept)
+	let valid = if dense {
+		MakeAllValid(kept)
+	} else {
+		List[Bool].WithCapacity(kept)
+	}
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 0
+		for i < n {
+			if mask[i] {
+				let ok = srcValid[i]
+				if !dense {
+					valid.Push(ok)
+				}
+				d.Push(if ok { src[i] } else { 0.0 })
+			}
+			i += 1
+		}
+		return SeriesFromFloat64Raw(name, d, valid)
+	}
+	// SAFETY: `d` (and `valid` when `!dense`) reserved `kept` slots; all `kept` entries are written below.
+	unsafe {
+		d.SetLen(kept)
+		if !dense {
+			valid.SetLen(kept)
+		}
+	}
+	let srcS = src.AsSlice()
+	let svS = srcValid.AsSlice()
+	let mS = mask.AsSlice()
+	fixed (srcS, svS, mS, d, valid) {
+		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, and `mS` has exactly `kept` true entries.
+		unsafe {
+			let ps = srcS.AsPtr()
+			let psv = svS.AsPtr() as *U8
+			let pm = mS.AsPtr() as *U8
+			let pd = d.AsPtr()
+			let pv = valid.AsPtr() as *U8
+			var outPos: I64 = 0
+			var i: I64 = 0
+			if dense {
+				for n - i >= 8 {
+					let w = *((pm + i) as *U64)
+					if w == 0u64 {
+						i += 8
+						continue
+					}
+					if w == ALL_VALID_U64 {
+						mem.Copy((pd + outPos) as *U8, (ps + i) as *U8, 64)
+						outPos += 8
+						i += 8
+						continue
+					}
+					var k: I64 = 0
+					for k < 8 {
+						if *(pm + i + k) != 0u8 {
+							*(pd + outPos) = *(ps + i + k)
+							outPos += 1
+						}
+						k += 1
+					}
+					i += 8
+				}
+				for i < n {
+					if *(pm + i) != 0u8 {
+						*(pd + outPos) = *(ps + i)
+						outPos += 1
+					}
+					i += 1
+				}
+			} else {
+				for i < n {
+					if *(pm + i) != 0u8 {
+						let ok = *(psv + i)
+						*(pv + outPos) = ok
+						*(pd + outPos) = if ok != 0u8 { *(ps + i) } else { 0.0 }
+						outPos += 1
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	SeriesFromFloat64Raw(name, d, valid)
+}
+
+/// Fast raw-pointer `Take` for `Int64` columns.
+fun TakeInt64Fast(name: String, src: List[I64], srcValid: List[Bool], indices: List[I64]) -> Series {
+	let n = srcValid.Len()
+	let m = indices.Len()
+	if m == 0 {
+		return SeriesFromInt64Raw(name, [], [])
+	}
+	let d = List[I64].WithCapacity(m)
+	let valid = List[Bool].WithCapacity(m)
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 0
+		for i < m {
+			let idx = indices[i]
+			if idx < 0 || idx >= n || !srcValid[idx] {
+				d.Push(0)
+				valid.Push(false)
+			} else {
+				d.Push(src[idx])
+				valid.Push(true)
+			}
+			i += 1
+		}
+		return SeriesFromInt64Raw(name, d, valid)
+	}
+	let dense = IsAllValidDense(srcValid)
+	// SAFETY: `d` and `valid` reserved `m` slots; all `m` entries are written in the loop below.
+	unsafe {
+		d.SetLen(m)
+		valid.SetLen(m)
+	}
+	let srcS = src.AsSlice()
+	let svS = srcValid.AsSlice()
+	let idxS = indices.AsSlice()
+	fixed (srcS, svS, idxS, d, valid) {
+		// SAFETY: all slices are pinned; index bounds `0 <= idx < n` are checked before every source read.
+		unsafe {
+			let ps = srcS.AsPtr()
+			let psv = svS.AsPtr() as *U8
+			let pi = idxS.AsPtr()
+			let pd = d.AsPtr()
+			let pv = valid.AsPtr() as *U8
+			var i: I64 = 0
+			if dense {
+				for i < m {
+					let idx = *(pi + i)
+					if idx < 0 || idx >= n {
+						*(pd + i) = 0
+						*(pv + i) = 0u8
+					} else {
+						*(pd + i) = *(ps + idx)
+						*(pv + i) = 1u8
+					}
+					i += 1
+				}
+			} else {
+				for i < m {
+					let idx = *(pi + i)
+					if idx < 0 || idx >= n || *(psv + idx) == 0u8 {
+						*(pd + i) = 0
+						*(pv + i) = 0u8
+					} else {
+						*(pd + i) = *(ps + idx)
+						*(pv + i) = 1u8
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	SeriesFromInt64Raw(name, d, valid)
+}
+
+/// Fast raw-pointer `Take` for `Float64` columns.
+fun TakeFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], indices: List[I64]) -> Series {
+	let n = srcValid.Len()
+	let m = indices.Len()
+	if m == 0 {
+		return SeriesFromFloat64Raw(name, [], [])
+	}
+	let d = List[F64].WithCapacity(m)
+	let valid = List[Bool].WithCapacity(m)
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 0
+		for i < m {
+			let idx = indices[i]
+			if idx < 0 || idx >= n || !srcValid[idx] {
+				d.Push(0.0)
+				valid.Push(false)
+			} else {
+				d.Push(src[idx])
+				valid.Push(true)
+			}
+			i += 1
+		}
+		return SeriesFromFloat64Raw(name, d, valid)
+	}
+	let dense = IsAllValidDense(srcValid)
+	// SAFETY: `d` and `valid` reserved `m` slots; all `m` entries are written in the loop below.
+	unsafe {
+		d.SetLen(m)
+		valid.SetLen(m)
+	}
+	let srcS = src.AsSlice()
+	let svS = srcValid.AsSlice()
+	let idxS = indices.AsSlice()
+	fixed (srcS, svS, idxS, d, valid) {
+		// SAFETY: all slices are pinned; index bounds `0 <= idx < n` are checked before every source read.
+		unsafe {
+			let ps = srcS.AsPtr()
+			let psv = svS.AsPtr() as *U8
+			let pi = idxS.AsPtr()
+			let pd = d.AsPtr()
+			let pv = valid.AsPtr() as *U8
+			var i: I64 = 0
+			if dense {
+				for i < m {
+					let idx = *(pi + i)
+					if idx < 0 || idx >= n {
+						*(pd + i) = 0.0
+						*(pv + i) = 0u8
+					} else {
+						*(pd + i) = *(ps + idx)
+						*(pv + i) = 1u8
+					}
+					i += 1
+				}
+			} else {
+				for i < m {
+					let idx = *(pi + i)
+					if idx < 0 || idx >= n || *(psv + idx) == 0u8 {
+						*(pd + i) = 0.0
+						*(pv + i) = 0u8
+					} else {
+						*(pd + i) = *(ps + idx)
+						*(pv + i) = 1u8
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	SeriesFromFloat64Raw(name, d, valid)
+}
+
+/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'"'`, `'\n'`, or `'\r'`, or `bs.Len()`.
+fun FindCsvSpecialSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
+	let n = bs.Len()
+	var i = start
+	if n - i >= 16 {
+		let vDelim = simd.U8x16.Splat(delim)
+		let vQuote = simd.U8x16.Splat(b'"')
+		let vLf = simd.U8x16.Splat(b'\n')
+		let vCr = simd.U8x16.Splat(b'\r')
+		for n - i >= 16 {
+			let v = simd.U8x16.LoadSlice(bs, i)
+			let m = v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vLf) | v.EqMask(vCr)
+			if m != 0u32 {
+				return i + bits.TrailingZeros32(m)
+			}
+			i += 16
+		}
+	}
+	for i < n {
+		let b = bs[i]
+		if b == delim || b == b'"' || b == b'\n' || b == b'\r' {
+			return i
+		}
+		i += 1
+	}
+	n
+}
+
+/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'\n'`, or `'\r'`, or `bs.Len()`.
+fun FindCsvFieldEndSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
+	let n = bs.Len()
+	var i = start
+	if n - i >= 16 {
+		let vDelim = simd.U8x16.Splat(delim)
+		let vLf = simd.U8x16.Splat(b'\n')
+		let vCr = simd.U8x16.Splat(b'\r')
+		for n - i >= 16 {
+			let v = simd.U8x16.LoadSlice(bs, i)
+			let m = v.EqMask(vDelim) | v.EqMask(vLf) | v.EqMask(vCr)
+			if m != 0u32 {
+				return i + bits.TrailingZeros32(m)
+			}
+			i += 16
+		}
+	}
+	for i < n {
+		let b = bs[i]
+		if b == delim || b == b'\n' || b == b'\r' {
+			return i
+		}
+		i += 1
+	}
+	n
+}

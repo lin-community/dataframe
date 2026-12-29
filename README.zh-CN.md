@@ -55,24 +55,24 @@ let res = try dataframe.DataFrame.FromParquetWithStats(pqBytes, opts)
 Println(res.frame.ToTableString())
 ```
 
-## 性能基线（Performance Baselines）
+## 性能基准（Apple M6，`Lin 0.22.0-rc.1 --opt speed`）
 
-在隔离 `Lin 0.20.2`（`aarch64-macos`）下执行 `lin bench . --samples 5 --time 200ms` 实测：
+于 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1 --opt speed`，依赖同步升级至 `gzip 0.3.3`、`lz4 0.1.5`、`zstd-pure 0.2.6`）同机前后对比实测：
 
-| 基准项 | Median | Mean | 吞吐 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSeriesSum100k` | 1.3 ms | 1.2 ms | 590.7 MB/s | 0 B | 0 |
-| `BenchDataFrameSlice10k` | 2.1 ms | 2.0 ms | 107.7 MB/s | 264.8 KB | 26 |
-| `BenchDataFrameGroupByAgg10k` | 18.9 ms | 20.5 ms | 12.1 MB/s | 885.8 KB | 20,205 |
-| `BenchDataFrameSort10k` | 7.7 ms | 7.7 ms | 29.8 MB/s | 776.8 KB | 54 |
-| `BenchParquetReadSnappy10k` | 7.7 ms | 8.3 ms | 5.3 MB/s | 1.0 MB | 278 |
-| `BenchParquetProjectedRead10k` | 4.7 ms | 5.0 ms | 8.7 MB/s | 423.0 KB | 139 |
-| `BenchDataFrameFilterByMask100k` | 5.9 ms | 6.0 ms | 388.0 MB/s | 660.3 KB | 26 |
-| `BenchDataFrameToCsv10k` | 5.0 ms | 4.9 ms | 45.3 MB/s | 256.0 KB | 14 |
-| `BenchParquetWriteZstd100k` | 488.2 ms | 497.5 ms | 5.5 MB/s | 31.8 MB | 1,619 |
-| `BenchParquetReadDict100k` | 110.0 ms | 109.6 ms | 2.3 MB/s | 12.2 MB | 1,245 |
-| `BenchParquetPushdownSkip` | 6.1 ms | 6.4 ms | 46.4 MB/s | 623.9 KB | 1,491 |
-| `BenchSnappyVsZstd` | 70.5 ms | 71.6 ms | 7.6 MB/s | 5.3 MB | 718 |
+| 测试项 | `v0.2.7`（优化前） | `v0.3.0`（优化后） | 加速比 | Python 参考 |
+| :--- | ---: | ---: | ---: | ---: |
+| `GroupBy(Utf8).Agg`（10 万行 × 5 聚合） | `37.64 ms` | `5.59 ms` | **6.7×** | `12.22 ms`（**快 2.19×**） |
+| `DataFrame.InnerJoin(I64)`（2 万 × 2 万） | `22.44 ms` | `3.55 ms` | **6.3×** | - |
+| `GroupBy(Int64).Agg`（2 万高基数） | `14.34 ms` | `2.51 ms` | **5.7×** | - |
+| `DataFrame.Slice`（5 万 × 3 列） | `2.34 ms` | `0.501 ms` | **4.7×** | - |
+| `Series.Std`（10 万 F64） | `0.106 ms` | `0.026 ms` | **4.0×** | - |
+| `DataFrame.SortBy(F64)`（2 万 × 3 列） | `9.33 ms` | `2.58 ms` | **3.6×** | `1.75 ms`（仅索引） |
+| `DataFrame.FromCsv`（2 万 × 3 列） | `11.85 ms` | `3.61 ms` | **3.3×** | `5.81 ms`（**快 1.61×**） |
+| `DataFrame.FilterByMask`（10 万 × 3 列） | `3.95 ms` | `2.27 ms` | **1.74×** | - |
+| `Series.Sum`（10 万 F64，NEON `F64x2`） | `0.011 ms` | `0.012 ms` | ~1.0× | - |
+| `Parquet Zstd Read`（2 万 × 3 列） | `2.30 ms` | `2.24 ms` | ~1.03× | - |
+
+`v0.3.0` 核心优化：单遍流式类型哈希聚合（`GroupBy.Agg`）、零桶分配链表哈希连接（`InnerJoinOn`/`LeftJoinOn`）、单态化乒乓归并排序（`SortBy`）、SIMD `F64x2` `Series.Std`、SWAR 掩码计数与裸指针 `FilterMask`/`Take`、`AppendSlice` 批量 `Series.Slice`、`U8x16` SIMD 列式单遍 CSV 解析与类型推断，以及零分配 `*Into` 接口（`ToCsvInto`、`ToCsvWithInto`、`ToParquetInto`、`ToParquetWithInto`、`FilterIndicesInto`、`FilterMaskIndicesInto`）。
 
 ## 开发与验证
 

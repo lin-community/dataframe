@@ -113,48 +113,35 @@ def Series {
 		let srcValid = self.validity
 		let span = end - start
 		let valid: List[Bool] = List[Bool].WithCapacity(span)
+		if span > 0 {
+			valid.AppendSlice(srcValid.AsSlice()[start..end])
+		}
 		match self.dtype {
 			.Int64 => {
-				let src = self.int64Data
 				let d: List[I64] = List[I64].WithCapacity(span)
-				var i = start
-				for i < end {
-					valid.Push(srcValid[i])
-					d.Push(src[i])
-					i += 1
+				if span > 0 {
+					d.AppendSlice(self.int64Data.AsSlice()[start..end])
 				}
 				SeriesFromInt64Raw(self.name, d, valid)
 			}
 			.Float64 => {
-				let src = self.float64Data
 				let d: List[F64] = List[F64].WithCapacity(span)
-				var i = start
-				for i < end {
-					valid.Push(srcValid[i])
-					d.Push(src[i])
-					i += 1
+				if span > 0 {
+					d.AppendSlice(self.float64Data.AsSlice()[start..end])
 				}
 				SeriesFromFloat64Raw(self.name, d, valid)
 			}
 			.Bool => {
-				let src = self.boolData
 				let d: List[Bool] = List[Bool].WithCapacity(span)
-				var i = start
-				for i < end {
-					valid.Push(srcValid[i])
-					d.Push(src[i])
-					i += 1
+				if span > 0 {
+					d.AppendSlice(self.boolData.AsSlice()[start..end])
 				}
 				SeriesFromBoolRaw(self.name, d, valid)
 			}
 			.Utf8 => {
-				let src = self.utf8Data
 				let d: List[String] = List[String].WithCapacity(span)
-				var i = start
-				for i < end {
-					valid.Push(srcValid[i])
-					d.Push(src[i])
-					i += 1
+				if span > 0 {
+					d.AppendSlice(self.utf8Data.AsSlice()[start..end])
 				}
 				SeriesFromUtf8Raw(self.name, d, valid)
 			}
@@ -163,9 +150,7 @@ def Series {
 				let d: List[List[U8]] = List[List[U8]].WithCapacity(span)
 				var i = start
 				for i < end {
-					let ok = srcValid[i]
-					valid.Push(ok)
-					if ok {
+					if srcValid[i] {
 						d.Push(CloneBytes(src[i]))
 					} else {
 						d.Push([])
@@ -183,42 +168,15 @@ def Series {
 		let srcValid = self.validity
 		let n = srcValid.Len()
 		let m = indices.Len()
+		match self.dtype {
+			.Int64 => return TakeInt64Fast(self.name, self.int64Data, srcValid, indices)
+			.Float64 => return TakeFloat64Fast(self.name, self.float64Data, srcValid, indices)
+			_ => {}
+		}
 		let valid: List[Bool] = List[Bool].WithCapacity(m)
 		match self.dtype {
-			.Int64 => {
-				let src = self.int64Data
-				let d: List[I64] = List[I64].WithCapacity(m)
-				var i: I64 = 0
-				for i < m {
-					let idx = indices[i]
-					if idx < 0 || idx >= n || !srcValid[idx] {
-						d.Push(0)
-						valid.Push(false)
-					} else {
-						d.Push(src[idx])
-						valid.Push(true)
-					}
-					i += 1
-				}
-				SeriesFromInt64Raw(self.name, d, valid)
-			}
-			.Float64 => {
-				let src = self.float64Data
-				let d: List[F64] = List[F64].WithCapacity(m)
-				var i: I64 = 0
-				for i < m {
-					let idx = indices[i]
-					if idx < 0 || idx >= n || !srcValid[idx] {
-						d.Push(0.0)
-						valid.Push(false)
-					} else {
-						d.Push(src[idx])
-						valid.Push(true)
-					}
-					i += 1
-				}
-				SeriesFromFloat64Raw(self.name, d, valid)
-			}
+			.Int64 => SeriesFromInt64Raw(self.name, [], [])
+			.Float64 => SeriesFromFloat64Raw(self.name, [], [])
 			.Bool => {
 				let src = self.boolData
 				let d: List[Bool] = List[Bool].WithCapacity(m)
@@ -279,36 +237,15 @@ def Series {
 	fun FilterMask(self, mask: List[Bool], kept: I64) -> Series {
 		let srcValid = self.validity
 		let n = srcValid.Len()
+		match self.dtype {
+			.Int64 => return FilterMaskInt64Fast(self.name, self.int64Data, srcValid, mask, kept)
+			.Float64 => return FilterMaskFloat64Fast(self.name, self.float64Data, srcValid, mask, kept)
+			_ => {}
+		}
 		let valid = List[Bool].WithCapacity(kept)
 		match self.dtype {
-			.Int64 => {
-				let src = self.int64Data
-				let d = List[I64].WithCapacity(kept)
-				var i: I64 = 0
-				for i < n {
-					if mask[i] {
-						let ok = srcValid[i]
-						valid.Push(ok)
-						d.Push(if ok { src[i] } else { 0 })
-					}
-					i += 1
-				}
-				SeriesFromInt64Raw(self.name, d, valid)
-			}
-			.Float64 => {
-				let src = self.float64Data
-				let d = List[F64].WithCapacity(kept)
-				var i: I64 = 0
-				for i < n {
-					if mask[i] {
-						let ok = srcValid[i]
-						valid.Push(ok)
-						d.Push(if ok { src[i] } else { 0.0 })
-					}
-					i += 1
-				}
-				SeriesFromFloat64Raw(self.name, d, valid)
-			}
+			.Int64 => SeriesFromInt64Raw(self.name, [], [])
+			.Float64 => SeriesFromFloat64Raw(self.name, [], [])
 			.Bool => {
 				let src = self.boolData
 				let d = List[Bool].WithCapacity(kept)
@@ -475,14 +412,19 @@ def Series {
 					}
 					.Float64 => {
 						let raw = self.float64Data
-						var i: I64 = 0
-						for i < n {
-							if valid[i] {
-								let d = raw[i] - mu
-								sumSq += d * d
-								cnt += 1
+						if n >= SIMD_AGG_MIN_LEN && IsAllValidDense(valid) {
+							sumSq = SimdSumSqDiffF64Dense(raw, mu)
+							cnt = n
+						} else {
+							var i: I64 = 0
+							for i < n {
+								if valid[i] {
+									let d = raw[i] - mu
+									sumSq += d * d
+									cnt += 1
+								}
+								i += 1
 							}
-							i += 1
 						}
 					}
 					_ => return .None

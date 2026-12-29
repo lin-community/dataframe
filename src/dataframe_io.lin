@@ -96,17 +96,15 @@ def DataFrame {
 		self.ToCsvWith(CsvOptions.Default())
 	}
 
-	/// Serializes this `DataFrame` to CSV according to `opts`.
+	/// Appends RFC 4180 CSV output directly into caller-owned `sb` (zero intermediate string allocation).
+	pub fun ToCsvInto(self, sb: StringBuilder) {
+		self.ToCsvWithInto(CsvOptions.Default(), sb)
+	}
 
-	pub fun ToCsvWith(self, opts: CsvOptions) -> String {
+	/// Appends CSV output according to `opts` directly into caller-owned `sb`.
+	pub fun ToCsvWithInto(self, opts: CsvOptions, sb: StringBuilder) {
 		let ncols = self.columns.Len()
 		let nrows = self.numRows
-		let estCap = if nrows > 0 && ncols > 0 {
-			nrows * ncols * 8 + ncols * 8
-		} else {
-			64
-		}
-		let sb = StringBuilder.WithCapacity(estCap)
 		let delim = opts.delimiter
 		if opts.hasHeader {
 			var c: I64 = 0
@@ -165,6 +163,20 @@ def DataFrame {
 			sb.Append("\n")
 			r += 1
 		}
+	}
+
+	/// Serializes this `DataFrame` to CSV according to `opts`.
+
+	pub fun ToCsvWith(self, opts: CsvOptions) -> String {
+		let ncols = self.columns.Len()
+		let nrows = self.numRows
+		let estCap = if nrows > 0 && ncols > 0 {
+			nrows * ncols * 8 + ncols * 8
+		} else {
+			64
+		}
+		let sb = StringBuilder.WithCapacity(estCap)
+		self.ToCsvWithInto(opts, sb)
 		sb.Build()
 	}
 
@@ -177,49 +189,20 @@ def DataFrame {
 	/// Parses a CSV string into a `DataFrame` according to `opts`.
 
 	pub fun FromCsvWith(input: String, opts: CsvOptions) -> DataFrame ! DataFrameError {
-		let rows = try ParseCsvRows(input, opts.delimiter)
-		if rows.Len() == 0 {
+		let parsed = try ParseCsvColumnar(input, opts)
+		let headers = parsed.0
+		let cols = parsed.1
+		let ncols = headers.Len()
+		if ncols == 0 {
 			return .Ok(DataFrame.Empty())
 		}
-		let headers: List[String] = []
-		var dataStart: I64 = 0
-		if opts.hasHeader {
-			for h in rows[0] {
-				headers.Push(h)
-			}
-			dataStart = 1
-		} else {
-			var c: I64 = 0
-			for c < rows[0].Len() {
-				let sb = StringBuilder.New()
-				sb.Append("col_")
-				sb.AppendI64(c)
-				headers.Push(sb.Build())
-				c += 1
-			}
-		}
-
-		let ncols = headers.Len()
-		let nrows = rows.Len() - dataStart
-		let seriesList: List[Series] = []
-
+		let seriesList = List[Series].WithCapacity(ncols)
 		var c: I64 = 0
 		for c < ncols {
-			let rawCol: List[String] = []
-			var r: I64 = 0
-			for r < nrows {
-				let row = rows[dataStart + r]
-				if c < row.Len() {
-					rawCol.Push(row[c])
-				} else {
-					rawCol.Push("")
-				}
-				r += 1
-			}
 			let s = if opts.inferTypes {
-				InferColumnSeries(headers[c], rawCol)
+				InferColumnSeriesFast(headers[c], cols[c])
 			} else {
-				BuildUtf8ColumnFromCsv(headers[c], rawCol)
+				BuildUtf8ColumnFromCsv(headers[c], cols[c])
 			}
 			seriesList.Push(s)
 			c += 1
@@ -285,6 +268,19 @@ def DataFrame {
 
 	pub fun ToParquet(self) -> List[U8] ! DataFrameError {
 		WriteParquet(self)
+	}
+
+	/// Appends Apache Parquet bytes directly into caller-owned `out` buffer (cleared before writing).
+	pub fun ToParquetInto(self, out: List[U8]) -> Unit ! DataFrameError {
+		self.ToParquetWithInto(ParquetWriteOptions.Default(), out)
+	}
+
+	/// Appends Apache Parquet bytes with explicit options directly into caller-owned `out` buffer.
+	pub fun ToParquetWithInto(self, opts: ParquetWriteOptions, out: List[U8]) -> Unit ! DataFrameError {
+		out.Clear()
+		let bytes = try WriteParquetWith(self, opts)
+		out.AppendSlice(bytes.AsSlice())
+		.Ok(.())
 	}
 
 	/// Serializes this `DataFrame` into Apache Parquet format with explicit options.

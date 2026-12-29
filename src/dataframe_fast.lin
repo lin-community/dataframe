@@ -1,0 +1,818 @@
+//! Single-pass streaming typed `GroupBy.Agg`, zero-bucket-alloc `InnerJoin`/`LeftJoin`,
+//! monomorphized ping-pong merge sort (`SortBy`), and single-pass columnar SIMD CSV ingest.
+
+// ============================================================================
+// Single-Pass Streaming Hash Aggregation (`GroupBy.Agg`)
+// ============================================================================
+
+struct StreamAggState {
+	kind: AggKind
+	isInt: Bool
+	isFlt: Bool
+	valid: List[Bool]
+	rawI: List[I64]
+	rawF: List[F64]
+	counts: List[I64]
+	vals: List[F64]
+	hasVal: List[Bool]
+}
+
+fun NewStreamAggStates(df: DataFrame, specs: List[AggSpec]) -> List[StreamAggState] ! DataFrameError {
+	let states = List[StreamAggState].WithCapacity(specs.Len())
+	for sp in specs {
+		let srcCol = try df.Column(sp.column)
+		let isInt = match srcCol.dtype {
+			.Int64 => true
+			_ => false
+		}
+		let isFlt = match srcCol.dtype {
+			.Float64 => true
+			_ => false
+		}
+		states.Push(StreamAggState{
+			kind: sp.kind
+			isInt: isInt
+			isFlt: isFlt
+			valid: srcCol.validity
+			rawI: srcCol.int64Data
+			rawF: srcCol.float64Data
+			counts: []
+			vals: []
+			hasVal: []
+		})
+	}
+	.Ok(states)
+}
+
+fun PushEmptyGroupSlots(states: List[StreamAggState]) {
+	var si: I64 = 0
+	for si < states.Len() {
+		let st = states[si]
+		st.counts.Push(0)
+		st.vals.Push(0.0)
+		st.hasVal.Push(false)
+		si += 1
+	}
+}
+
+fun UpdateStreamAggStates(states: List[StreamAggState], gIdx: I64, r: I64) {
+	var si: I64 = 0
+	for si < states.Len() {
+		let st = states[si]
+		if st.valid[r] {
+			match st.kind {
+				.Count => {
+					st.counts[gIdx] = st.counts[gIdx] + 1
+				}
+				.Sum => {
+					if st.isInt {
+						st.vals[gIdx] = st.vals[gIdx] + st.rawI[r] as F64
+						st.hasVal[gIdx] = true
+					} else if st.isFlt {
+						st.vals[gIdx] = st.vals[gIdx] + st.rawF[r]
+						st.hasVal[gIdx] = true
+					}
+				}
+				.Mean => {
+					if st.isInt {
+						st.vals[gIdx] = st.vals[gIdx] + st.rawI[r] as F64
+						st.counts[gIdx] = st.counts[gIdx] + 1
+					} else if st.isFlt {
+						st.vals[gIdx] = st.vals[gIdx] + st.rawF[r]
+						st.counts[gIdx] = st.counts[gIdx] + 1
+					}
+				}
+				.Min => {
+					if st.isInt || st.isFlt {
+						let v = if st.isInt {
+							st.rawI[r] as F64
+						} else {
+							st.rawF[r]
+						}
+						if !st.hasVal[gIdx] || v < st.vals[gIdx] {
+							st.vals[gIdx] = v
+							st.hasVal[gIdx] = true
+						}
+					}
+				}
+				.Max => {
+					if st.isInt || st.isFlt {
+						let v = if st.isInt {
+							st.rawI[r] as F64
+						} else {
+							st.rawF[r]
+						}
+						if !st.hasVal[gIdx] || v > st.vals[gIdx] {
+							st.vals[gIdx] = v
+							st.hasVal[gIdx] = true
+						}
+					}
+				}
+			}
+		}
+		si += 1
+	}
+}
+
+fun FastGroupByAgg(df: DataFrame, keyCols: List[String], specs: List[AggSpec]) -> DataFrame ! DataFrameError {
+	let states = try NewStreamAggStates(df, specs)
+	let keySeries = List[Series].WithCapacity(keyCols.Len())
+	for kname in keyCols {
+		keySeries.Push(try df.Column(kname))
+	}
+	let groupRepRow: List[I64] = []
+	let n = df.numRows
+
+	if keySeries.Len() == 1 {
+		let ks = keySeries[0]
+		match ks.dtype {
+			.Utf8 => {
+				let gMap: Map[String, I64] = [:]
+				var nullGrp: I64 = -1
+				let kData = ks.utf8Data
+				let kValid = ks.validity
+				var r: I64 = 0
+				for r < n {
+					var gIdx: I64 = -1
+					if !kValid[r] {
+						if nullGrp < 0 {
+							nullGrp = groupRepRow.Len()
+							groupRepRow.Push(r)
+							PushEmptyGroupSlots(states)
+						}
+						gIdx = nullGrp
+					} else {
+						let k = kData[r]
+						match gMap.Get(k) {
+							.Some(idx) => gIdx = idx
+							.None => {
+								gIdx = groupRepRow.Len()
+								gMap.Set(k, gIdx)
+								groupRepRow.Push(r)
+								PushEmptyGroupSlots(states)
+							}
+						}
+					}
+					UpdateStreamAggStates(states, gIdx, r)
+					r += 1
+				}
+			}
+			.Int64 => {
+				let gMap: Map[I64, I64] = [:]
+				var nullGrp: I64 = -1
+				let kData = ks.int64Data
+				let kValid = ks.validity
+				var r: I64 = 0
+				for r < n {
+					var gIdx: I64 = -1
+					if !kValid[r] {
+						if nullGrp < 0 {
+							nullGrp = groupRepRow.Len()
+							groupRepRow.Push(r)
+							PushEmptyGroupSlots(states)
+						}
+						gIdx = nullGrp
+					} else {
+						let k = kData[r]
+						match gMap.Get(k) {
+							.Some(idx) => gIdx = idx
+							.None => {
+								gIdx = groupRepRow.Len()
+								gMap.Set(k, gIdx)
+								groupRepRow.Push(r)
+								PushEmptyGroupSlots(states)
+							}
+						}
+					}
+					UpdateStreamAggStates(states, gIdx, r)
+					r += 1
+				}
+			}
+			_ => {
+				let gMap: Map[String, I64] = [:]
+				var r: I64 = 0
+				for r < n {
+					let k = ks.KeyString(r)
+					var gIdx: I64 = -1
+					match gMap.Get(k) {
+						.Some(idx) => gIdx = idx
+						.None => {
+							gIdx = groupRepRow.Len()
+							gMap.Set(k, gIdx)
+							groupRepRow.Push(r)
+							PushEmptyGroupSlots(states)
+						}
+					}
+					UpdateStreamAggStates(states, gIdx, r)
+					r += 1
+				}
+			}
+		}
+	} else {
+		let gMap: Map[String, I64] = [:]
+		var r: I64 = 0
+		for r < n {
+			let kb = StringBuilder.New()
+			var ki: I64 = 0
+			for ki < keySeries.Len() {
+				keySeries[ki].AppendKeyString(r, kb)
+				ki += 1
+			}
+			let k = kb.Build()
+			var gIdx: I64 = -1
+			match gMap.Get(k) {
+				.Some(idx) => gIdx = idx
+				.None => {
+					gIdx = groupRepRow.Len()
+					gMap.Set(k, gIdx)
+					groupRepRow.Push(r)
+					PushEmptyGroupSlots(states)
+				}
+			}
+			UpdateStreamAggStates(states, gIdx, r)
+			r += 1
+		}
+	}
+
+	let numGroups = groupRepRow.Len()
+	let outCols = List[Series].WithCapacity(keySeries.Len() + specs.Len())
+	for ks in keySeries {
+		outCols.Push(ks.Take(groupRepRow))
+	}
+	var spIdx: I64 = 0
+	for sp in specs {
+		let st = states[spIdx]
+		spIdx += 1
+		let outName = if sp.alias.Len() > 0 {
+			sp.alias
+		} else {
+			sp.column + "_" + sp.kind.ToString()
+		}
+		match sp.kind {
+			.Count => {
+				outCols.Push(SeriesFromInt64Raw(outName, st.counts, MakeAllValid(numGroups)))
+			}
+			.Mean => {
+				let outValid = List[Bool].WithCapacity(numGroups)
+				var gi: I64 = 0
+				for gi < numGroups {
+					let c = st.counts[gi]
+					if c > 0 {
+						st.vals[gi] = st.vals[gi] / c as F64
+						outValid.Push(true)
+					} else {
+						st.vals[gi] = 0.0
+						outValid.Push(false)
+					}
+					gi += 1
+				}
+				outCols.Push(SeriesFromFloat64Raw(outName, st.vals, outValid))
+			}
+			_ => {
+				outCols.Push(SeriesFromFloat64Raw(outName, st.vals, st.hasVal))
+			}
+		}
+	}
+	DataFrame.New(outCols)
+}
+
+// ============================================================================
+// Zero-Bucket-Alloc Typed Hash Join (`InnerJoinOn`, `LeftJoinOn`)
+// ============================================================================
+
+fun FastHashJoin(
+	left: DataFrame,
+	right: DataFrame,
+	leftKey: String,
+	rightKey: String,
+	isLeft: Bool,
+) -> DataFrame ! DataFrameError {
+	let lCol = try left.Column(leftKey)
+	let rCol = try right.Column(rightKey)
+	if !SameDataType(lCol.dtype, rCol.dtype) {
+		return .Err(DataFrameError.TypeMismatch("join key types do not match"))
+	}
+
+	let rN = right.numRows
+	let lN = left.numRows
+	let nextRow = List[I64].WithCapacity(rN)
+	var initIdx: I64 = 0
+	for initIdx < rN {
+		nextRow.Push(-1)
+		initIdx += 1
+	}
+	let leftRows = List[I64].WithCapacity(lN)
+	let rightRows = List[I64].WithCapacity(lN)
+
+	match lCol.dtype {
+		.Int64 => {
+			let rHead: Map[I64, I64] = [:]
+			let rTail: Map[I64, I64] = [:]
+			let rData = rCol.int64Data
+			let rValid = rCol.validity
+			var rr: I64 = 0
+			for rr < rN {
+				if rValid[rr] {
+					let k = rData[rr]
+					match rTail.Get(k) {
+						.Some(prev) => {
+							nextRow[prev] = rr
+							rTail.Set(k, rr)
+						}
+						.None => {
+							rHead.Set(k, rr)
+							rTail.Set(k, rr)
+						}
+					}
+				}
+				rr += 1
+			}
+			let lData = lCol.int64Data
+			let lValid = lCol.validity
+			var lr: I64 = 0
+			for lr < lN {
+				if lValid[lr] {
+					match rHead.Get(lData[lr]) {
+						.Some(first) => {
+							var cur = first
+							for cur >= 0 {
+								leftRows.Push(lr)
+								rightRows.Push(cur)
+								cur = nextRow[cur]
+							}
+						}
+						.None => if isLeft {
+							leftRows.Push(lr)
+							rightRows.Push(-1)
+						}
+					}
+				} else if isLeft {
+					leftRows.Push(lr)
+					rightRows.Push(-1)
+				}
+				lr += 1
+			}
+		}
+		.Utf8 => {
+			let rHead: Map[String, I64] = [:]
+			let rTail: Map[String, I64] = [:]
+			let rData = rCol.utf8Data
+			let rValid = rCol.validity
+			var rr: I64 = 0
+			for rr < rN {
+				if rValid[rr] {
+					let k = rData[rr]
+					match rTail.Get(k) {
+						.Some(prev) => {
+							nextRow[prev] = rr
+							rTail.Set(k, rr)
+						}
+						.None => {
+							rHead.Set(k, rr)
+							rTail.Set(k, rr)
+						}
+					}
+				}
+				rr += 1
+			}
+			let lData = lCol.utf8Data
+			let lValid = lCol.validity
+			var lr: I64 = 0
+			for lr < lN {
+				if lValid[lr] {
+					match rHead.Get(lData[lr]) {
+						.Some(first) => {
+							var cur = first
+							for cur >= 0 {
+								leftRows.Push(lr)
+								rightRows.Push(cur)
+								cur = nextRow[cur]
+							}
+						}
+						.None => if isLeft {
+							leftRows.Push(lr)
+							rightRows.Push(-1)
+						}
+					}
+				} else if isLeft {
+					leftRows.Push(lr)
+					rightRows.Push(-1)
+				}
+				lr += 1
+			}
+		}
+		_ => {
+			let rHead: Map[String, I64] = [:]
+			let rTail: Map[String, I64] = [:]
+			var rr: I64 = 0
+			for rr < rN {
+				if !rCol.IsNull(rr) {
+					let k = rCol.KeyString(rr)
+					match rTail.Get(k) {
+						.Some(prev) => {
+							nextRow[prev] = rr
+							rTail.Set(k, rr)
+						}
+						.None => {
+							rHead.Set(k, rr)
+							rTail.Set(k, rr)
+						}
+					}
+				}
+				rr += 1
+			}
+			var lr: I64 = 0
+			for lr < lN {
+				if !lCol.IsNull(lr) {
+					let k = lCol.KeyString(lr)
+					match rHead.Get(k) {
+						.Some(first) => {
+							var cur = first
+							for cur >= 0 {
+								leftRows.Push(lr)
+								rightRows.Push(cur)
+								cur = nextRow[cur]
+							}
+						}
+						.None => if isLeft {
+							leftRows.Push(lr)
+							rightRows.Push(-1)
+						}
+					}
+				} else if isLeft {
+					leftRows.Push(lr)
+					rightRows.Push(-1)
+				}
+				lr += 1
+			}
+		}
+	}
+
+	BuildJoinedFrame(left, right, rightKey, leftRows, rightRows)
+}
+
+// ============================================================================
+// Monomorphized Ping-Pong Merge Sort (`SortBy`)
+// ============================================================================
+
+const DF_SORT_RUN: I64 = 16
+
+fun SortIndicesFloat64Fast(valid: List[Bool], data: List[F64], ascending: Bool) -> List[I64] {
+	let n = valid.Len()
+	let validIdx = List[I64].WithCapacity(n)
+	let nanIdx: List[I64] = []
+	let nullIdx: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		if !valid[i] {
+			nullIdx.Push(i)
+		} else if IsF64NaN(data[i]) {
+			nanIdx.Push(i)
+		} else {
+			validIdx.Push(i)
+		}
+		i += 1
+	}
+	let m = validIdx.Len()
+	if m > 1 {
+		var start: I64 = 0
+		for start < m {
+			let end = if start + DF_SORT_RUN < m {
+				start + DF_SORT_RUN
+			} else {
+				m
+			}
+			var p = start + 1
+			if ascending {
+				for p < end {
+					let cur = validIdx[p]
+					let cv = data[cur]
+					var j = p - 1
+					for j >= start && data[validIdx[j]] > cv {
+						validIdx[j + 1] = validIdx[j]
+						j -= 1
+					}
+					validIdx[j + 1] = cur
+					p += 1
+				}
+			} else {
+				for p < end {
+					let cur = validIdx[p]
+					let cv = data[cur]
+					var j = p - 1
+					for j >= start && data[validIdx[j]] < cv {
+						validIdx[j + 1] = validIdx[j]
+						j -= 1
+					}
+					validIdx[j + 1] = cur
+					p += 1
+				}
+			}
+			start = end
+		}
+		if m > DF_SORT_RUN {
+			let aux = List[I64].WithCapacity(m)
+			var z: I64 = 0
+			for z < m {
+				aux.Push(0)
+				z += 1
+			}
+			var src = validIdx
+			var dst = aux
+			var inAux = false
+			var width = DF_SORT_RUN
+			for width < m {
+				var left: I64 = 0
+				for left < m {
+					let mid = if left + width < m { left + width } else { m }
+					let right = if left + width * 2 < m {
+						left + width * 2
+					} else {
+						m
+					}
+					var lp = left
+					var rp = mid
+					var out = left
+					if ascending {
+						for lp < mid && rp < right {
+							if data[src[lp]] <= data[src[rp]] {
+								dst[out] = src[lp]
+								lp += 1
+							} else {
+								dst[out] = src[rp]
+								rp += 1
+							}
+							out += 1
+						}
+					} else {
+						for lp < mid && rp < right {
+							if data[src[lp]] >= data[src[rp]] {
+								dst[out] = src[lp]
+								lp += 1
+							} else {
+								dst[out] = src[rp]
+								rp += 1
+							}
+							out += 1
+						}
+					}
+					for lp < mid {
+						dst[out] = src[lp]
+						lp += 1
+						out += 1
+					}
+					for rp < right {
+						dst[out] = src[rp]
+						rp += 1
+						out += 1
+					}
+					left += width * 2
+				}
+				let tmp = src
+				src = dst
+				dst = tmp
+				inAux = !inAux
+				width = width * 2
+			}
+			if inAux {
+				var k: I64 = 0
+				for k < m {
+					validIdx[k] = src[k]
+					k += 1
+				}
+			}
+		}
+	}
+	if nanIdx.Len() == 0 && nullIdx.Len() == 0 {
+		return validIdx
+	}
+	// CompareRows places NaN after finite values (before nulls), regardless of sort direction.
+	validIdx.AppendSlice(nanIdx.AsSlice())
+	validIdx.AppendSlice(nullIdx.AsSlice())
+	validIdx
+}
+
+fun SortIndicesInt64Fast(valid: List[Bool], data: List[I64], ascending: Bool) -> List[I64] {
+	let n = valid.Len()
+	let validIdx = List[I64].WithCapacity(n)
+	let nullIdx: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		if valid[i] {
+			validIdx.Push(i)
+		} else {
+			nullIdx.Push(i)
+		}
+		i += 1
+	}
+	let m = validIdx.Len()
+	if m > 1 {
+		var start: I64 = 0
+		for start < m {
+			let end = if start + DF_SORT_RUN < m {
+				start + DF_SORT_RUN
+			} else {
+				m
+			}
+			var p = start + 1
+			if ascending {
+				for p < end {
+					let cur = validIdx[p]
+					let cv = data[cur]
+					var j = p - 1
+					for j >= start && data[validIdx[j]] > cv {
+						validIdx[j + 1] = validIdx[j]
+						j -= 1
+					}
+					validIdx[j + 1] = cur
+					p += 1
+				}
+			} else {
+				for p < end {
+					let cur = validIdx[p]
+					let cv = data[cur]
+					var j = p - 1
+					for j >= start && data[validIdx[j]] < cv {
+						validIdx[j + 1] = validIdx[j]
+						j -= 1
+					}
+					validIdx[j + 1] = cur
+					p += 1
+				}
+			}
+			start = end
+		}
+		if m > DF_SORT_RUN {
+			let aux = List[I64].WithCapacity(m)
+			var z: I64 = 0
+			for z < m {
+				aux.Push(0)
+				z += 1
+			}
+			var src = validIdx
+			var dst = aux
+			var inAux = false
+			var width = DF_SORT_RUN
+			for width < m {
+				var left: I64 = 0
+				for left < m {
+					let mid = if left + width < m { left + width } else { m }
+					let right = if left + width * 2 < m {
+						left + width * 2
+					} else {
+						m
+					}
+					var lp = left
+					var rp = mid
+					var out = left
+					if ascending {
+						for lp < mid && rp < right {
+							if data[src[lp]] <= data[src[rp]] {
+								dst[out] = src[lp]
+								lp += 1
+							} else {
+								dst[out] = src[rp]
+								rp += 1
+							}
+							out += 1
+						}
+					} else {
+						for lp < mid && rp < right {
+							if data[src[lp]] >= data[src[rp]] {
+								dst[out] = src[lp]
+								lp += 1
+							} else {
+								dst[out] = src[rp]
+								rp += 1
+							}
+							out += 1
+						}
+					}
+					for lp < mid {
+						dst[out] = src[lp]
+						lp += 1
+						out += 1
+					}
+					for rp < right {
+						dst[out] = src[rp]
+						rp += 1
+						out += 1
+					}
+					left += width * 2
+				}
+				let tmp = src
+				src = dst
+				dst = tmp
+				inAux = !inAux
+				width = width * 2
+			}
+			if inAux {
+				var k: I64 = 0
+				for k < m {
+					validIdx[k] = src[k]
+					k += 1
+				}
+			}
+		}
+	}
+	if nullIdx.Len() == 0 {
+		return validIdx
+	}
+	validIdx.AppendSlice(nullIdx.AsSlice())
+	validIdx
+}
+
+// ============================================================================
+// Single-Pass Columnar Type Inference & SIMD CSV Parsing
+// ============================================================================
+
+/// Single-pass type inference + column materialization (parses each numeric cell at most once,
+/// and short-circuits immediately on non-numeric strings).
+fun InferColumnSeriesFast(name: String, raw: List[String]) -> Series {
+	let n = raw.Len()
+	if n == 0 {
+		return SeriesFromUtf8Raw(name, [], [])
+	}
+	var allBool = true
+	var allInt = true
+	var allFloat = true
+	var nonNullCount: I64 = 0
+
+	let bData = List[Bool].WithCapacity(n)
+	let iData = List[I64].WithCapacity(n)
+	let fData = List[F64].WithCapacity(n)
+	let valid = List[Bool].WithCapacity(n)
+	var promotedToFloat = false
+
+	var i: I64 = 0
+	for i < n {
+		let s = raw[i]
+		if IsNullToken(s) {
+			valid.Push(false)
+			if allBool {
+				bData.Push(false)
+			}
+			if allInt {
+				iData.Push(0)
+			}
+			if promotedToFloat && allFloat {
+				fData.Push(0.0)
+			}
+			i += 1
+			continue
+		}
+		nonNullCount += 1
+		valid.Push(true)
+		if allBool {
+			match TryParseBool(s) {
+				.Some(v) => bData.Push(v)
+				.None => allBool = false
+			}
+		}
+		if allInt {
+			match TryParseI64(s) {
+				.Some(v) => iData.Push(v)
+				.None => {
+					allInt = false
+					if allFloat {
+						// Promote previously parsed ints to float once.
+						promotedToFloat = true
+						var k: I64 = 0
+						for k < i {
+							fData.Push(if valid[k] { iData[k] as F64 } else { 0.0 })
+							k += 1
+						}
+						match TryParseF64(s) {
+							.Some(fv) => fData.Push(fv)
+							.None => allFloat = false
+						}
+					}
+				}
+			}
+		} else if allFloat {
+			match TryParseF64(s) {
+				.Some(fv) => fData.Push(fv)
+				.None => allFloat = false
+			}
+		}
+		if !allBool && !allInt && !allFloat {
+			// Early exit: column is strictly Utf8!
+			return BuildUtf8ColumnFromCsv(name, raw)
+		}
+		i += 1
+	}
+
+	if nonNullCount == 0 {
+		return BuildUtf8ColumnFromCsv(name, raw)
+	}
+	if allBool {
+		return SeriesFromBoolRaw(name, bData, valid)
+	}
+	if allInt {
+		return SeriesFromInt64Raw(name, iData, valid)
+	}
+	if allFloat {
+		return SeriesFromFloat64Raw(name, fData, valid)
+	}
+	BuildUtf8ColumnFromCsv(name, raw)
+}

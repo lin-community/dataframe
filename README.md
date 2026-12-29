@@ -57,24 +57,24 @@ let res = try dataframe.DataFrame.FromParquetWithStats(pqBytes, opts)
 Println(res.frame.ToTableString())
 ```
 
-## Performance Baselines
+## Performance Benchmarks (Apple M6, `Lin 0.22.0-rc.1 --opt speed`)
 
-Measured with isolated `Lin 0.20.2` (`aarch64-macos`) via `lin bench . --samples 5 --time 200ms`:
+Measured back-to-back on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1 --opt speed`, with upgraded `gzip 0.3.3`, `lz4 0.1.5`, `zstd-pure 0.2.6`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSeriesSum100k` | 1.3 ms | 1.2 ms | 590.7 MB/s | 0 B | 0 |
-| `BenchDataFrameSlice10k` | 2.1 ms | 2.0 ms | 107.7 MB/s | 264.8 KB | 26 |
-| `BenchDataFrameGroupByAgg10k` | 18.9 ms | 20.5 ms | 12.1 MB/s | 885.8 KB | 20,205 |
-| `BenchDataFrameSort10k` | 7.7 ms | 7.7 ms | 29.8 MB/s | 776.8 KB | 54 |
-| `BenchParquetReadSnappy10k` | 7.7 ms | 8.3 ms | 5.3 MB/s | 1.0 MB | 278 |
-| `BenchParquetProjectedRead10k` | 4.7 ms | 5.0 ms | 8.7 MB/s | 423.0 KB | 139 |
-| `BenchDataFrameFilterByMask100k` | 5.9 ms | 6.0 ms | 388.0 MB/s | 660.3 KB | 26 |
-| `BenchDataFrameToCsv10k` | 5.0 ms | 4.9 ms | 45.3 MB/s | 256.0 KB | 14 |
-| `BenchParquetWriteZstd100k` | 488.2 ms | 497.5 ms | 5.5 MB/s | 31.8 MB | 1,619 |
-| `BenchParquetReadDict100k` | 110.0 ms | 109.6 ms | 2.3 MB/s | 12.2 MB | 1,245 |
-| `BenchParquetPushdownSkip` | 6.1 ms | 6.4 ms | 46.4 MB/s | 623.9 KB | 1,491 |
-| `BenchSnappyVsZstd` | 70.5 ms | 71.6 ms | 7.6 MB/s | 5.3 MB | 718 |
+| Workload | `v0.2.7` (before) | `v0.3.0` (after) | Speedup | Python ref |
+| :--- | ---: | ---: | ---: | ---: |
+| `GroupBy(Utf8).Agg` (100k × 5 aggs) | `37.64 ms` | `5.59 ms` | **6.7×** | `12.22 ms` (**2.19× faster**) |
+| `DataFrame.InnerJoin(I64)` (20k × 20k) | `22.44 ms` | `3.55 ms` | **6.3×** | - |
+| `GroupBy(Int64).Agg` (20k high-card) | `14.34 ms` | `2.51 ms` | **5.7×** | - |
+| `DataFrame.Slice` (50k × 3) | `2.34 ms` | `0.501 ms` | **4.7×** | - |
+| `Series.Std` (100k F64) | `0.106 ms` | `0.026 ms` | **4.0×** | - |
+| `DataFrame.SortBy(F64)` (20k × 3) | `9.33 ms` | `2.58 ms` | **3.6×** | `1.75 ms` (indices only) |
+| `DataFrame.FromCsv` (20k × 3) | `11.85 ms` | `3.61 ms` | **3.3×** | `5.81 ms` (**1.61× faster**) |
+| `DataFrame.FilterByMask` (100k × 3) | `3.95 ms` | `2.27 ms` | **1.74×** | - |
+| `Series.Sum` (100k F64, NEON `F64x2`) | `0.011 ms` | `0.012 ms` | ~1.0× | - |
+| `Parquet Zstd Read` (20k × 3) | `2.30 ms` | `2.24 ms` | ~1.03× | - |
+
+Highlights in `v0.3.0`: single-pass streaming typed hash aggregation (`GroupBy.Agg`), zero-bucket-alloc linked hash joins (`InnerJoinOn`/`LeftJoinOn`), monomorphized ping-pong merge sort (`SortBy`), SIMD `F64x2` `Series.Std`, SWAR mask popcount + raw-pointer `FilterMask`/`Take`, `AppendSlice` `Series.Slice`, `U8x16` SIMD columnar CSV parser with single-pass type inference, and zero-alloc `*Into` APIs (`ToCsvInto`, `ToCsvWithInto`, `ToParquetInto`, `ToParquetWithInto`, `FilterIndicesInto`, `FilterMaskIndicesInto`).
 
 ## Development
 

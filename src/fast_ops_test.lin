@@ -1,0 +1,188 @@
+//! Differential, edge-case, zero-alloc `*Into`, and concurrency (`--race`) tests for
+//! SIMD `Std`, SWAR mask counting, fast `Filter`/`Take`/`Sort`/`GroupBy`/`Join`, and columnar CSV.
+
+import core.math
+import std.testing
+
+@Test
+fun TestSimdStdAndSwarMaskCountBoundaries(t: ^testing.Test) {
+	// Test CountMaskTrueFast & FilterMaskIndicesInto across SWAR 255-round boundary (> 2040 elements)
+	let lens: List[I64] = [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 2040, 2048, 2500, 4105]
+	let out = List[I64].New()
+	for n in lens {
+		let allTrue = List[Bool].WithCapacity(n)
+		let alt = List[Bool].WithCapacity(n)
+		var expAlt: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			allTrue.Push(true)
+			let keep = i % 3 != 0
+			alt.Push(keep)
+			if keep {
+				expAlt += 1
+			}
+			i += 1
+		}
+		t.Equal(CountMaskTrueFast(allTrue), n)
+		t.Equal(CountMaskTrueFast(alt), expAlt)
+		FilterMaskIndicesInto(alt, out)
+		t.Equal(out.Len(), expAlt)
+		if expAlt > 0 {
+			t.Equal(out[0], 1)
+		}
+	}
+
+	// Differential test for Series.Std (SIMD dense vs scalar) across lengths 0..40 and 513
+	let stdLens: List[I64] = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 513]
+	for n in stdLens {
+		let vals = List[F64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			vals.Push((i * 19 % 47) as F64 - 20.5)
+			i += 1
+		}
+		let s = Series.FromFloat64("v", vals)
+		let got = s.Std()
+		if n == 0 {
+			t.Equal(got, .None)
+		} else if n == 1 {
+			t.Equal(got, .Some(0.0))
+		} else {
+			var sum: F64 = 0.0
+			for v in vals {
+				sum += v
+			}
+			let mu = sum / n as F64
+			var sq: F64 = 0.0
+			for v in vals {
+				let d = v - mu
+				sq += d * d
+			}
+			let exp = math.Sqrt(sq / (n - 1) as F64)
+			match got {
+				.Some(g) => t.Assert(math.Abs(g - exp) < 1e-9)
+				.None => t.Fail("expected Some Std")
+			}
+		}
+	}
+}
+
+@Test
+fun TestFastGroupByJoinSortAndColumnarCsvPromotion(t: ^testing.Test) {
+	// Duplicate keys & nulls in Int64 and Utf8 GroupBy + Join (order preservation check)
+	let left = t.AssertOk(DataFrame.New([
+		Series.FromOptInt64("id", [.Some(2), .None, .Some(1), .Some(2), .Some(3)]),
+		Series.FromOptUtf8("grp", [.Some("b"), .None, .Some("a"), .Some("b"), .None]),
+		Series.FromOptFloat64("val", [.Some(10.0), .Some(5.0), .Some(20.0), .None, .Some(15.0)]),
+	]))
+	let right = t.AssertOk(DataFrame.New([
+		Series.FromOptInt64("id", [.Some(2), .Some(2), .None, .Some(1)]),
+		Series.FromUtf8("tag", ["first_2", "second_2", "null_r", "one"]),
+	]))
+
+	let gbStr = t.AssertOk(t.AssertOk(left.GroupBy(["grp"])).Agg([
+		AggSpec.Count("val", "cnt"), AggSpec.Sum("val", "sum"), AggSpec.Mean("val", "avg"),
+		AggSpec.Min("val", "min"), AggSpec.Max("val", "max"),
+	]))
+	t.Equal(gbStr.NumRows(), 3) // "b", null, "a" in first-seen order
+	let grpCol = t.AssertOk(gbStr.Column("grp"))
+	t.Equal(grpCol.GetUtf8(0), .Some("b"))
+	t.Assert(grpCol.IsNull(1))
+	t.Equal(grpCol.GetUtf8(2), .Some("a"))
+	t.Equal(t.AssertOk(gbStr.Column("cnt")).GetInt64(0), .Some(1))
+	t.Equal(t.AssertOk(gbStr.Column("sum")).GetFloat64(1), .Some(20.0))
+
+	let gbInt = t.AssertOk(t.AssertOk(left.GroupBy(["id"])).Agg([AggSpec.Sum("val", "s")]))
+	t.Equal(gbInt.NumRows(), 4)
+
+	// InnerJoin preserves duplicate right-row order ("first_2" before "second_2")
+	let ij = t.AssertOk(left.InnerJoin(right, "id"))
+	t.Equal(ij.NumRows(), 5) // id=2 matches 2x (row0 & row3 => 4), id=1 matches 1x => 5
+	let tagCol = t.AssertOk(ij.Column("tag"))
+	t.Equal(tagCol.GetUtf8(0), .Some("first_2"))
+	t.Equal(tagCol.GetUtf8(1), .Some("second_2"))
+	t.Equal(tagCol.GetUtf8(2), .Some("one"))
+	t.Equal(tagCol.GetUtf8(3), .Some("first_2"))
+	t.Equal(tagCol.GetUtf8(4), .Some("second_2"))
+
+	// LeftJoin includes null & unmatched rows with null right columns
+	let lj = t.AssertOk(left.LeftJoin(right, "id"))
+	t.Equal(lj.NumRows(), 7)
+	let lTag = t.AssertOk(lj.Column("tag"))
+	t.Assert(lTag.IsNull(2)) // left row 1 (null id)
+	t.Assert(lTag.IsNull(6)) // left row 4 (id=3 unmatched)
+
+	// SortBy Float64 with NaN, -Inf, +Inf, nulls (NaN after finite, nulls strictly last)
+	let nanV = 0.0 / 0.0
+	let dfSort = t.AssertOk(DataFrame.New([
+		Series.FromInt64("row", [0, 1, 2, 3, 4, 5]),
+		Series.FromOptFloat64("x", [.Some(nanV), .Some(3.0), .None, .Some(-1.0), .Some(3.0), .Some(0.0)]),
+	]))
+	let asc = t.AssertOk(dfSort.SortBy("x", true))
+	let ascRows = t.AssertOk(asc.Column("row"))
+	t.Equal(ascRows.GetInt64(0), .Some(3)) // -1.0
+	t.Equal(ascRows.GetInt64(1), .Some(5)) // 0.0
+	t.Equal(ascRows.GetInt64(2), .Some(1)) // 3.0 (stable: row 1 before row 4)
+	t.Equal(ascRows.GetInt64(3), .Some(4)) // 3.0
+	t.Equal(ascRows.GetInt64(4), .Some(0)) // NaN
+	t.Equal(ascRows.GetInt64(5), .Some(2)) // null strictly last
+
+	let desc = t.AssertOk(dfSort.SortBy("x", false))
+	let descRows = t.AssertOk(desc.Column("row"))
+	t.Equal(descRows.GetInt64(0), .Some(1)) // 3.0 (stable)
+	t.Equal(descRows.GetInt64(1), .Some(4)) // 3.0
+	t.Equal(descRows.GetInt64(2), .Some(5)) // 0.0
+	t.Equal(descRows.GetInt64(3), .Some(3)) // -1.0
+	t.Equal(descRows.GetInt64(4), .Some(0)) // NaN
+	t.Equal(descRows.GetInt64(5), .Some(2)) // null strictly last
+
+	// Columnar CSV: BOM + CRLF + quoted embedded quotes + Int->Float promotion + short row
+	let csvText = "﻿k,num,note\r\n1,10,\"a\"\"b\"\r\n2,12.5,plain\r\n3,null\r\n"
+	let parsed = t.AssertOk(DataFrame.FromCsv(csvText))
+	t.Equal(parsed.NumRows(), 3)
+	let numCol = t.AssertOk(parsed.Column("num"))
+	t.Assert(numCol.dtype == DataType.Float64)
+	t.Equal(numCol.GetFloat64(0), .Some(10.0))
+	t.Equal(numCol.GetFloat64(1), .Some(12.5))
+	t.Assert(numCol.IsNull(2))
+	t.Equal(t.AssertOk(parsed.Column("note")).GetUtf8(0), .Some("a\"b"))
+	t.Assert(t.AssertOk(parsed.Column("note")).IsNull(2))
+}
+
+@Test
+fun TestZeroAllocIntoApisParity(t: ^testing.Test) {
+	let df = t.AssertOk(DataFrame.New([
+		Series.FromInt64("id", [1, 2, 3, 4]),
+		Series.FromFloat64("v", [1.5, 2.5, 3.5, 4.5]),
+		Series.FromUtf8("s", ["alpha", "b,c", "d\"e", "plain"]),
+	]))
+
+	// ToCsvInto parity
+	let refCsv = df.ToCsv()
+	let sb = StringBuilder.New()
+	df.ToCsvInto(sb)
+	t.Equal(sb.Build(), refCsv)
+
+	// ToParquetInto parity & buffer reuse
+	let refPq = t.AssertOk(df.ToParquet())
+	let out = List[U8].New()
+	t.AssertOk(df.ToParquetInto(out))
+	t.Equal(out.Len(), refPq.Len())
+	t.AssertOk(df.ToParquetInto(out))
+	t.Equal(out.Len(), refPq.Len())
+	let rt = t.AssertOk(DataFrame.FromParquet(out))
+	t.Equal(rt.NumRows(), 4)
+
+	// FilterIndicesInto parity & length mismatch check
+	let idxOut = List[I64].New()
+	t.AssertOk(df.FilterIndicesInto([true, false, true, true], idxOut))
+	t.Equal(idxOut.Len(), 3)
+	t.Equal(idxOut[0], 0)
+	t.Equal(idxOut[1], 2)
+	t.Equal(idxOut[2], 3)
+	let badErr = df.FilterIndicesInto([true, false], idxOut)
+	match badErr {
+		.Ok(_) => t.Fail("expected LengthMismatch error")
+		.Err(_) => {}
+	}
+}

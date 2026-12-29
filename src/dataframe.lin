@@ -297,6 +297,14 @@ fun TryParseBool(s: String) -> ?Bool {
 }
 
 fun IsNullToken(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 {
+		return true
+	}
+	let b0 = s.ByteAt(0)
+	if b0 != b'n' && b0 != b'N' && b0 != b' ' && b0 != b'\t' && b0 != b'\r' && b0 != b'\n' {
+		return false
+	}
 	let t = TrimAscii(s)
 	t.Len() == 0 || t == "null" || t == "NULL" || t == "NA" || t == "NaN"
 }
@@ -417,15 +425,17 @@ fun MergeSortIndices(col: Series, indices: List[I64], ascending: Bool) -> List[I
 	if n <= 1 {
 		return indices
 	}
-	let aux: List[I64] = []
+	match col.dtype {
+		.Int64 => return SortIndicesInt64Fast(col.validity, col.int64Data, ascending)
+		.Float64 => return SortIndicesFloat64Fast(col.validity, col.float64Data, ascending)
+		_ => {}
+	}
+	let aux = List[I64].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		aux.Push(0)
 		i += 1
 	}
-	match col.dtype {
-		.Int64 => MergeSortRangeInt64(col.validity, col.RawInt64View(), indices, aux, 0, n, ascending)
-		_ => MergeSortRange(col, indices, aux, 0, n, ascending)
-	}
+	MergeSortRange(col, indices, aux, 0, n, ascending)
 	indices
 }
