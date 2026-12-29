@@ -2467,3 +2467,99 @@ fun TestNativeNumericKeyCsvDelimiterAndMaskGatherRegression(t: ^testing.Test) {
 		.Err(_) => t.Assert(false)
 	}
 }
+
+@Test
+fun TestNanInfEmptyMismatchAndMalformedCsvNdjsonBoundaries(t: ^testing.Test) {
+	let nan = 0.0 / 0.0
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+
+	// 1. Series length mismatch rejected by DataFrame.New
+	let s3 = Series.FromInt64("a", [1, 2, 3])
+	let s2 = Series.FromInt64("b", [10, 20])
+	_ = t.AssertErr(DataFrame.New([s3, s2]))
+
+	// 2. Duplicate column name rejected
+	_ = t.AssertErr(DataFrame.New([Series.FromInt64("dup", [1]), Series.FromInt64("dup", [2])]))
+
+	// 3. FilterByMask length mismatch rejected
+	let df2 = t.AssertOk(DataFrame.New([Series.FromInt64("x", [1, 2])]))
+	_ = t.AssertErr(df2.FilterByMask([true]))
+
+	// 4. NaN / +Inf / -Inf Series aggregations & CSV serialization
+	let sf = Series.FromFloat64("f", [1.0, posInf, negInf, 2.0])
+	match sf.Min() {
+		.Some(v) => t.Assert(IsF64Inf(v) && v < 0.0)
+		.None => t.Fail("expected -Inf min")
+	}
+	match sf.Max() {
+		.Some(v) => t.Assert(IsF64Inf(v) && v > 0.0)
+		.None => t.Fail("expected +Inf max")
+	}
+	let sfNan = Series.FromFloat64("fn", [nan, 1.0, 2.0])
+	match sfNan.Sum() {
+		.Some(v) => t.Assert(IsF64NaN(v))
+		.None => t.Fail("expected NaN sum")
+	}
+	let nfDf = t.AssertOk(DataFrame.New([Series.FromFloat64("v", [nan, posInf, negInf])]))
+	t.Equal(nfDf.ToCsv(), "v\nNaN\nInf\n-Inf\n")
+
+	// 5. Empty DataFrame CSV / NDJSON round-trip
+	let emptyDf = DataFrame.Empty()
+	t.Equal(emptyDf.NumRows(), 0)
+	t.Equal(emptyDf.NumCols(), 0)
+	let parsedEmptyCsv = t.AssertOk(DataFrame.FromCsv(""))
+	t.Equal(parsedEmptyCsv.NumRows(), 0)
+
+	// 6. Malformed CSV (unterminated quote) & malformed NDJSON fail closed
+	_ = t.AssertErr(DataFrame.FromCsv("a,b\n\"unterminated,2\n"))
+	_ = t.AssertErr(DataFrame.FromJsonLines("{not valid json}\n"))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentDataFrameAggAndParquetRaceSafety(t: ^testing.Test) {
+	let vals = List[F64].WithCapacity(256)
+	var k: I64 = 0
+	for k < 256 {
+		vals.Push((k + 1) as F64 * 0.5)
+		k += 1
+	}
+	let df = t.AssertOk(DataFrame.New([Series.FromFloat64("x", vals)]))
+	let parquetBytes = t.AssertOk(df.ToParquet())
+	let refSum = t.AssertSome(t.AssertOk(df.Column("x")).Sum())
+
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		tasks.Push(spawn {
+			var iter: I64 = 0
+			for iter < 15 {
+				let loaded = match DataFrame.FromParquet(parquetBytes) {
+					.Ok(d) => d
+					.Err(_) => return false
+				}
+				let col = match loaded.Column("x") {
+					.Ok(c) => c
+					.Err(_) => return false
+				}
+				match col.Sum() {
+					.Some(s) => {
+						if s != refSum {
+							return false
+						}
+					}
+					.None => return false
+				}
+				iter += 1
+			}
+			true
+		})
+		w += 1
+	}
+	var i: I64 = 0
+	for i < tasks.Len() {
+		t.Assert(tasks[i].Join())
+		i += 1
+	}
+}

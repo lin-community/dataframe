@@ -5,18 +5,18 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "ec2f298f5dd3c3a1d7bbaee1ad3c9f3586ab3d82"
+rev = "d896b42a9a32ba5d89d87c6d13332b731f5aa4ea"
 pkg = "lin-community/bytes"
-version = "0.3.5"
+version = "0.3.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.0"
-rev = "6de29c4e14087dd100a5890bad74c37620bd4688"
+rev = "4e52b69da175ba0dea5e8bdd57c8e723b6fa26cd"
 pkg = "lin-community/gzip"
-version = "0.3.0"
+version = "0.3.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -24,16 +24,16 @@ deps = ["bytes"]
 name = "lz4"
 git = "https://github.com/lin-community/lz4.git"
 requested = "version:>=0.1.1"
-rev = "83a67861c10c1835ba4aaa3e840dcc35a191b2e9"
+rev = "6188f6b53894c6404d1e6d2fd0f38a1e556a746d"
 pkg = "lin-community/lz4"
-version = "0.1.1"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "zstd_pure"
 git = "https://github.com/lin-community/zstd-pure.git"
 requested = "version:>=0.1.4"
-rev = "4cf44153f012ccd8aed509303eda0b7fcab3e8ed"
+rev = "928ebbe610b6e1a02b230fde7474905cc8f6c93b"
 pkg = "lin-community/zstd-pure"
-version = "0.2.3"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
