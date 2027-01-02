@@ -1,0 +1,226 @@
+//! Parquet Thrift Compact metadata decoders (`ColumnMetaData`, `ColumnChunk`, `RowGroup`, `FileMetaData`).
+
+fun ReadColumnMetaData(var r: ThriftReader) -> ParquetColumnMetaData ! DataFrameError {
+	let encs: List[I32] = []
+	let paths: List[String] = []
+	var cm = ParquetColumnMetaData{
+		physType: 0 as I32
+		encodings: encs
+		pathInSchema: paths
+		codec: 0 as I32
+		numValues: 0
+		totalUncompressedSize: 0
+		totalCompressedSize: 0
+		dataPageOffset: 0
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop {
+			break
+		}
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // ColumnMetaData.type
+				cm.physType = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_LIST { // ColumnMetaData.encodings
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					cm.encodings.Push(try r.ReadI32())
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_LIST { // ColumnMetaData.path_in_schema
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					cm.pathInSchema.Push(try r.ReadString())
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_I32 { // ColumnMetaData.codec
+				cm.codec = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			5 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.num_values
+				cm.numValues = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.total_uncompressed_size
+				cm.totalUncompressedSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			7 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.total_compressed_size
+				cm.totalCompressedSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			9 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.data_page_offset
+				cm.dataPageOffset = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			11 => if fh.fieldType == THRIFT_I64 { // ColumnMetaData.dictionary_page_offset
+				cm.dictionaryPageOffset = try r.ReadI64()
+				cm.hasDictionaryPageOffset = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			12 => if fh.fieldType == THRIFT_STRUCT { // ColumnMetaData.statistics
+				cm.statistics = try ReadParquetStatistics(var r)
+				cm.hasStatistics = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cm)
+}
+
+fun ReadColumnChunk(var r: ThriftReader) -> ParquetColumnChunk ! DataFrameError {
+	var cc = ParquetColumnChunk{
+		fileOffset: 0
+		hasMetaData: false
+		metaData: ParquetColumnMetaData{
+			physType: 0 as I32
+			encodings: []
+			pathInSchema: []
+			codec: 0 as I32
+			numValues: 0
+			totalUncompressedSize: 0
+			totalCompressedSize: 0
+			dataPageOffset: 0
+		}
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop {
+			break
+		}
+		match fh.fieldId as I64 {
+			2 => if fh.fieldType == THRIFT_I64 { // ColumnChunk.file_offset
+				cc.fileOffset = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_STRUCT { // ColumnChunk.meta_data
+				cc.metaData = try ReadColumnMetaData(var r)
+				cc.hasMetaData = true
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(cc)
+}
+
+fun ReadRowGroup(var r: ThriftReader) -> ParquetRowGroup ! DataFrameError {
+	let cols: List[ParquetColumnChunk] = []
+	var rg = ParquetRowGroup{ columns: cols; totalByteSize: 0; numRows: 0 }
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop {
+			break
+		}
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_LIST { // RowGroup.columns
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					rg.columns.Push(try ReadColumnChunk(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_I64 { // RowGroup.total_byte_size
+				rg.totalByteSize = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I64 { // RowGroup.num_rows
+				rg.numRows = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(rg)
+}
+
+fun ReadFileMetaData(var r: ThriftReader) -> ParquetFileMetaData ! DataFrameError {
+	let schema: List[ParquetSchemaElement] = []
+	let rowGroups: List[ParquetRowGroup] = []
+	var meta = ParquetFileMetaData{
+		version: 1 as I32
+		schema: schema
+		numRows: 0
+		rowGroups: rowGroups
+		createdBy: ""
+	}
+	r.BeginStruct()
+	for {
+		let fh = try r.ReadFieldHeader()
+		if fh.stop {
+			break
+		}
+		match fh.fieldId as I64 {
+			1 => if fh.fieldType == THRIFT_I32 { // FileMetaData.version
+				meta.version = try r.ReadI32()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			2 => if fh.fieldType == THRIFT_LIST { // FileMetaData.schema
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					meta.schema.Push(try ReadSchemaElement(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			3 => if fh.fieldType == THRIFT_I64 { // FileMetaData.num_rows
+				meta.numRows = try r.ReadI64()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			4 => if fh.fieldType == THRIFT_LIST { // FileMetaData.row_groups
+				let lh = try r.ReadListHeader()
+				var i: I64 = 0
+				for i < lh.size {
+					meta.rowGroups.Push(try ReadRowGroup(var r))
+					i += 1
+				}
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			6 => if fh.fieldType == THRIFT_BINARY { // FileMetaData.created_by
+				meta.createdBy = try r.ReadString()
+			} else {
+				try r.Skip(fh.fieldType)
+			}
+			_ => try r.Skip(fh.fieldType)
+		}
+	}
+	r.EndStruct()
+	.Ok(meta)
+}

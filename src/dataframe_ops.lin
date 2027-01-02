@@ -279,13 +279,19 @@ def DataFrame {
 
 	pub fun SortBy(self, colName: String, ascending: Bool) -> DataFrame ! DataFrameError {
 		let col = try self.Column(colName)
-		let indices: List[I64] = []
-		var i: I64 = 0
-		for i < self.numRows {
-			indices.Push(i)
-			i += 1
+		let sorted = match col.dtype {
+			.Int64 => SortIndicesInt64Fast(col.validity, col.int64Data, ascending)
+			.Float64 => SortIndicesFloat64Fast(col.validity, col.float64Data, ascending)
+			_ => {
+				let indices = List[I64].WithCapacity(self.numRows)
+				var i: I64 = 0
+				for i < self.numRows {
+					indices.Push(i)
+					i += 1
+				}
+				MergeSortIndices(col, indices, ascending)
+			}
 		}
-		let sorted = MergeSortIndices(col, indices, ascending)
 		.Ok(self.Take(sorted))
 	}
 

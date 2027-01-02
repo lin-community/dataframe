@@ -1,0 +1,361 @@
+//! Pure-Lin Snappy raw block compression and bounded decompression (Apache Parquet `SNAPPY`).
+
+import core.bits
+import core.mem
+
+/// Conservative default maximum decompressed output per Snappy block (64 MiB).
+pub const MAX_SNAPPY_UNCOMPRESSED_BYTES: I64 = 67108864
+
+const SNAPPY_HASH_TABLE_SIZE: I64 = 4096
+const SNAPPY_HASH_MASK: U32 = 0xFFFu32
+const SNAPPY_HASH_SHIFT: U32 = 20u32
+const SNAPPY_HASH_MULT: U32 = 0x1E35A7BDu32
+const SNAPPY_MAX_MATCH_OFFSET: I64 = 65535
+
+fun SnappyEmitLiteral(out: List[U8], src: List[U8], start: I64, length: I64) {
+	if length <= 0 {
+		return
+	}
+	let n = length - 1
+	if n < 60 {
+		out.Push((n as U8) << 2u8)
+	} else if n < 256 {
+		out.Push(60u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+	} else if n < 65536 {
+		out.Push(61u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+	} else if n < 16777216 {
+		out.Push(62u8 << 2u8)
+		out.Push((n & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push(((n >> 16) & 0xFF) as U8)
+	} else {
+		out.Push(63u8 << 2u8)
+		AppendLeU32(out, n as U32)
+	}
+	AppendBytesRange(out, src, start, length)
+}
+
+fun SnappyEmitCopy(out: List[U8], offset: I64, length: I64) {
+	var rem = length
+	for rem > 0 {
+		if rem >= 4 && rem <= 11 && offset < 2048 {
+			let tag = ((((offset >> 8) & 0x07) << 5) | ((rem - 4 & 0x07) << 2) | 1) as U8
+			out.Push(tag)
+			out.Push((offset & 0xFF) as U8)
+			rem = 0
+		} else {
+			let chunk = if rem > 64 { 64 } else { rem }
+			if offset < 65536 {
+				let tag = (((chunk - 1 & 0x3F) << 2) | 2) as U8
+				out.Push(tag)
+				AppendLeU16(out, offset as U16)
+			} else {
+				let tag = (((chunk - 1 & 0x3F) << 2) | 3) as U8
+				out.Push(tag)
+				AppendLeU32(out, offset as U32)
+			}
+			rem -= chunk
+		}
+	}
+}
+
+@NoGC
+fun SnappyHash4(src: List[U8], pos: I64) -> I64 {
+	let v = match bits.ReadU32LE(src.AsSlice(), pos) {
+		.Some(x) => x
+		.None => panic "SnappyHash4 hash window out of bounds"
+	}
+	let h = (v * SNAPPY_HASH_MULT) >> SNAPPY_HASH_SHIFT
+	(h & SNAPPY_HASH_MASK) as I64
+}
+
+/// Compresses `src` using the standard Snappy raw block format (compatible with Apache Parquet `SNAPPY`).
+pub fun SnappyCompress(src: List[U8]) -> List[U8] {
+	let n = src.Len()
+	let initCap = if n < 64 { n + 16 } else { n + 64 }
+	let out = List[U8].WithCapacity(initCap)
+	AppendVarint32(out, n as U32)
+	if n == 0 {
+		return out
+	}
+	if n < 4 {
+		SnappyEmitLiteral(out, src, 0, n)
+		return out
+	}
+
+	let table = List[I32].WithCapacity(SNAPPY_HASH_TABLE_SIZE)
+	// SAFETY: `table` was allocated with capacity `SNAPPY_HASH_TABLE_SIZE` and every slot is initialized below before reading.
+	unsafe {
+		table.SetLen(SNAPPY_HASH_TABLE_SIZE)
+	}
+	let srcSlice = src.AsSlice()
+	let tblSlice = table.AsSlice()
+
+	fixed (srcSlice, tblSlice) {
+		// SAFETY: `srcSlice` is pinned with length `n >= 4` and `tblSlice` has length `SNAPPY_HASH_TABLE_SIZE` (4096).
+		// All reads verify `n - ip >= 4` / `n - ip - matchLen >= 8` using overflow-safe subtraction,
+		// and `cand` is strictly bounded to `[0, ip)` with `ip - cand <= SNAPPY_MAX_MATCH_OFFSET`.
+		unsafe {
+			let sp = srcSlice.AsPtr()
+			let tp = tblSlice.AsPtr()
+			var ti: I64 = 0
+			for ti < SNAPPY_HASH_TABLE_SIZE {
+				*(tp + ti) = -1 as I32
+				ti += 1
+			}
+
+			var ip: I64 = 0
+			var nextEmit: I64 = 0
+			let limit = n - 4
+
+			for ip <= limit {
+				let v = mem.ReadUnaligned[U32]((sp + ip) as *U32)
+				let h = (((v * SNAPPY_HASH_MULT) >> SNAPPY_HASH_SHIFT) & SNAPPY_HASH_MASK) as I64
+				let cand = *(tp + h) as I64
+				*(tp + h) = ip as I32
+
+				if cand >= 0 && ip - cand <= SNAPPY_MAX_MATCH_OFFSET &&
+						mem.ReadUnaligned[U32]((sp + cand) as *U32) == v {
+					if ip > nextEmit {
+						SnappyEmitLiteral(out, src, nextEmit, ip - nextEmit)
+					}
+					let offset = ip - cand
+					var matchLen: I64 = 4
+					for n - ip - matchLen >= 8 {
+						let a = mem.ReadUnaligned[U64]((sp + cand + matchLen) as *U64)
+						let b = mem.ReadUnaligned[U64]((sp + ip + matchLen) as *U64)
+						let diff = a ^ b
+						if diff != 0u64 {
+							matchLen += (bits.TrailingZeros64(diff) >> 3) as I64
+							break
+						}
+						matchLen += 8
+					}
+					if n - ip - matchLen < 8 {
+						for ip + matchLen < n && *(sp + cand + matchLen) == *(sp + ip + matchLen) {
+							matchLen += 1
+						}
+					}
+					SnappyEmitCopy(out, offset, matchLen)
+					ip += matchLen
+					nextEmit = ip
+				} else {
+					ip += 1
+				}
+			}
+
+			if nextEmit < n {
+				SnappyEmitLiteral(out, src, nextEmit, n - nextEmit)
+			}
+		}
+	}
+	out
+}
+
+/// Decompresses a Snappy raw block buffer back to its original bytes.
+/// Rejects blocks declaring more than `MAX_SNAPPY_UNCOMPRESSED_BYTES` (64 MiB) before allocation.
+pub fun SnappyDecompress(src: List[U8]) -> List[U8] ! DataFrameError {
+	SnappyDecompressRangeWithLimit(src, 0, src.Len(), MAX_SNAPPY_UNCOMPRESSED_BYTES)
+}
+
+/// Decompresses a Snappy raw block buffer with an explicit maximum uncompressed byte budget.
+pub fun SnappyDecompressWithLimit(src: List[U8], maxUncompressedBytes: I64) -> List[U8] ! DataFrameError {
+	SnappyDecompressRangeWithLimit(src, 0, src.Len(), maxUncompressedBytes)
+}
+
+fun SnappyDecompressRange(src: List[U8], start: I64, end: I64) -> List[U8] ! DataFrameError {
+	SnappyDecompressRangeWithLimit(src, start, end, MAX_SNAPPY_UNCOMPRESSED_BYTES)
+}
+
+fun SnappyDecompressRangeWithLimit(
+	src: List[U8],
+	start: I64,
+	end: I64,
+	maxUncompressedBytes: I64,
+) -> List[U8] ! DataFrameError {
+	if start < 0 || end > src.Len() || start >= end {
+		return .Err(DataFrameError.SnappyError("empty Snappy input"))
+	}
+	if maxUncompressedBytes < 0 {
+		return .Err(DataFrameError.SnappyError("invalid Snappy max uncompressed bytes limit"))
+	}
+	let hdrPair = try ReadVarint32At(src, start, end, .SnappyError, "invalid uncompressed length varint")
+	let uncompressedLen = hdrPair.0 as I64
+	if uncompressedLen < 0 || uncompressedLen > maxUncompressedBytes {
+		return .Err(DataFrameError.SnappyError("Snappy uncompressed length exceeds max uncompressed bytes limit"))
+	}
+	let targetLen = uncompressedLen
+	var pos = hdrPair.1
+	// Bounded pre-allocation prevents forged-header OOM on tiny bomb inputs.
+	let compSpan = end - pos
+	var curCap = if targetLen < 64 {
+		targetLen
+	} else if compSpan <= targetLen / 4 {
+		compSpan * 4
+	} else {
+		targetLen
+	}
+	let out = List[U8].WithCapacity(curCap)
+	if curCap > 0 {
+		// SAFETY: `out` was allocated with capacity `curCap`; `outLen` tracks initialized prefix `[0, outLen)`, never read past `outLen`, and `out.SetLen(outLen)` trims before returning.
+		unsafe {
+			out.SetLen(curCap)
+		}
+	}
+	let srcSlice = src.AsSlice()
+	var outLen: I64 = 0
+	var errMsg = ""
+
+	for pos < end && errMsg.Len() == 0 {
+		var needGrow: I64 = 0
+		let outSlice = out.AsSlice()
+		fixed (srcSlice, outSlice) {
+			// SAFETY: `srcSlice` is pinned with `end <= srcSlice.Len()`; `outSlice` is pinned with length `curCap`;
+			// every source read checks `end - pos >= required`, every match read checks `1 <= offset <= outLen`,
+			// and every destination write checks `curCap - outLen >= writeLen` (breaking to grow if needed).
+			unsafe {
+				let sp = srcSlice.AsPtr()
+				let op = outSlice.AsPtr()
+				for pos < end {
+					let tokenPos = pos
+					let tag = *(sp + pos)
+					pos += 1
+					let tagType = tag & 0x03u8
+					if tagType == 0u8 {
+						let lenCode = (tag >> 2u8) as I64
+						var litLen: I64 = 0
+						if lenCode < 60 {
+							litLen = lenCode + 1
+						} else {
+							let extraBytes = lenCode - 59
+							if end - pos < extraBytes {
+								errMsg = "truncated Snappy literal length"
+								break
+							}
+							var v: I64 = 0
+							var eb: I64 = 0
+							for eb < extraBytes {
+								v = v | ((*(sp + pos + eb) as I64) << (eb * 8))
+								eb += 1
+							}
+							pos += extraBytes
+							litLen = v + 1
+						}
+						if end - pos < litLen {
+							errMsg = "truncated Snappy literal payload"
+							break
+						}
+						if targetLen - outLen < litLen {
+							errMsg = "Snappy decompressed output exceeded header length"
+							break
+						}
+						if curCap - outLen < litLen {
+							pos = tokenPos
+							needGrow = outLen + litLen
+							break
+						}
+						mem.Copy(op + outLen, sp + pos, litLen)
+						outLen += litLen
+						pos += litLen
+					} else {
+						var copyLen: I64 = 0
+						var offset: I64 = 0
+						if tagType == 1u8 {
+							if pos >= end {
+								errMsg = "truncated Snappy copy-1 offset"
+								break
+							}
+							copyLen = ((tag >> 2u8) & 0x07u8) as I64 + 4
+							offset = ((((tag >> 5u8) & 0x07u8) as I64) << 8) | (*(sp + pos) as I64)
+							pos += 1
+						} else if tagType == 2u8 {
+							if end - pos < 2 {
+								errMsg = "truncated Snappy copy-2 offset"
+								break
+							}
+							copyLen = (tag >> 2u8) as I64 + 1
+							offset = (*(sp + pos) as I64) | ((*(sp + pos + 1) as I64) << 8)
+							pos += 2
+						} else {
+							if end - pos < 4 {
+								errMsg = "truncated Snappy copy-4 offset"
+								break
+							}
+							copyLen = (tag >> 2u8) as I64 + 1
+							offset = (*(sp + pos) as I64) | ((*(sp + pos + 1) as I64) << 8) |
+								((*(sp + pos + 2) as I64) << 16) | ((*(sp + pos + 3) as I64) << 24)
+							pos += 4
+						}
+						if offset <= 0 || offset > outLen {
+							errMsg = if tagType == 1u8 {
+								"invalid Snappy copy-1 offset"
+							} else if tagType == 2u8 {
+								"invalid Snappy copy-2 offset"
+							} else {
+								"invalid Snappy copy-4 offset"
+							}
+							break
+						}
+						if targetLen - outLen < copyLen {
+							errMsg = "Snappy decompressed output exceeded header length"
+							break
+						}
+						if curCap - outLen < copyLen {
+							pos = tokenPos
+							needGrow = outLen + copyLen
+							break
+						}
+						let copyStart = outLen - offset
+						if offset >= copyLen {
+							mem.Copy(op + outLen, op + copyStart, copyLen)
+						} else if offset == 1 {
+							let fill = *(op + copyStart)
+							var k: I64 = 0
+							for k < copyLen {
+								*(op + outLen + k) = fill
+								k += 1
+							}
+						} else {
+							var k: I64 = 0
+							for k < copyLen {
+								*(op + outLen + k) = *(op + copyStart + k)
+								k += 1
+							}
+						}
+						outLen += copyLen
+					}
+				}
+			}
+		}
+		if needGrow > 0 {
+			var nextCap = curCap * 2
+			if nextCap < needGrow {
+				nextCap = needGrow
+			}
+			if nextCap > targetLen {
+				nextCap = targetLen
+			}
+			out.Reserve(nextCap - curCap)
+			// SAFETY: `out.Reserve(nextCap - curCap)` guarantees capacity >= `nextCap`; `outLen` bounds all reads, and `SetLen(outLen)` trims before returning.
+			unsafe {
+				out.SetLen(nextCap)
+			}
+			curCap = nextCap
+		}
+	}
+
+	// SAFETY: `0 <= outLen <= curCap <= out.Cap()` and every byte in `[0, outLen)` was initialized above.
+	unsafe {
+		out.SetLen(outLen)
+	}
+	if errMsg.Len() > 0 {
+		return .Err(DataFrameError.SnappyError(errMsg))
+	}
+	if outLen != targetLen {
+		return .Err(DataFrameError.SnappyError("Snappy decompressed length mismatch"))
+	}
+	.Ok(out)
+}

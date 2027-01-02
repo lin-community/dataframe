@@ -2,14 +2,110 @@ import core.bits
 import core.mem
 
 fun IsRangeAllValid(valid: List[Bool], start: I64, count: I64) -> Bool {
-	var i: I64 = 0
-	for i < count {
-		if !valid[start + i] {
-			return false
-		}
-		i += 1
+	if count <= 0 {
+		return true
 	}
-	true
+	if !valid[start] || !valid[start + count - 1] {
+		return false
+	}
+	if count <= 2 {
+		return true
+	}
+	if SizeOf[Bool]() != 1 {
+		var i: I64 = 1
+		for i < count - 1 {
+			if !valid[start + i] {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	var ok = true
+	let s = valid.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with `start >= 0` and `start + count <= s.Len()` (`SizeOf[Bool]() == 1`); unaligned 8-byte reads check `count - i >= 32/8` and byte tail stays in `[0, count)`.
+		unsafe {
+			let p = s.AsPtr() as *U8 + start
+			var i: I64 = 0
+			for count - i >= 32 {
+				let w0 = mem.ReadUnaligned[U64]((p + i) as *U64)
+				let w1 = mem.ReadUnaligned[U64]((p + i + 8) as *U64)
+				let w2 = mem.ReadUnaligned[U64]((p + i + 16) as *U64)
+				let w3 = mem.ReadUnaligned[U64]((p + i + 24) as *U64)
+				if ((w0 ^ ALL_VALID_U64) | (w1 ^ ALL_VALID_U64) | (w2 ^ ALL_VALID_U64) | (w3 ^ ALL_VALID_U64)) != 0u64 {
+					ok = false
+					break
+				}
+				i += 32
+			}
+			if ok {
+				for count - i >= 8 {
+					if mem.ReadUnaligned[U64]((p + i) as *U64) != ALL_VALID_U64 {
+						ok = false
+						break
+					}
+					i += 8
+				}
+			}
+			if ok {
+				for i < count {
+					if *(p + i) != 1u8 {
+						ok = false
+						break
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	ok
+}
+
+fun CountRangeValidFast(valid: List[Bool], start: I64, count: I64) -> I64 {
+	if count <= 0 {
+		return 0
+	}
+	if SizeOf[Bool]() != 1 || count < 16 {
+		var cnt: I64 = 0
+		var i: I64 = 0
+		for i < count {
+			if valid[start + i] {
+				cnt += 1
+			}
+			i += 1
+		}
+		return cnt
+	}
+	var total: I64 = 0
+	let s = valid.AsSlice()
+	fixed (s) {
+		// SAFETY: `s` is pinned with `start >= 0` and `start + count <= s.Len()` (`SizeOf[Bool]() == 1`); unaligned 8-byte reads check `count - i >= 8` and byte tail stays in `[0, count)`.
+		unsafe {
+			let p = s.AsPtr() as *U8 + start
+			var i: I64 = 0
+			let mask01: U64 = 0x0101010101010101u64
+			for count - i >= 8 {
+				var chunk: U64 = 0u64
+				var rounds: I64 = 0
+				for count - i >= 8 && rounds < 255 {
+					let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+					chunk += w & mask01
+					i += 8
+					rounds += 1
+				}
+				let p16 = (chunk & 0x00FF00FF00FF00FFu64) + ((chunk >> 8u64) & 0x00FF00FF00FF00FFu64)
+				total += (((p16 * 0x0001000100010001u64) >> 48u64) & 0xFFFFu64) as I64
+			}
+			for i < count {
+				if *(p + i) != 0u8 {
+					total += 1
+				}
+				i += 1
+			}
+		}
+	}
+	total
 }
 
 fun DecodePlainValuesIntoBuilder(

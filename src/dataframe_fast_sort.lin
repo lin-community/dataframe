@@ -1,0 +1,424 @@
+//! Monomorphized ping-pong merge sort (`SortBy`) and single-pass columnar CSV type inference.
+
+import core.mem
+
+const DF_SORT_RUN: I64 = 16
+
+fun SortIndicesFloat64Fast(valid: List[Bool], data: List[F64], ascending: Bool) -> List[I64] {
+	let n = valid.Len()
+	let validIdx = List[I64].WithCapacity(n)
+	let nanIdx: List[I64] = []
+	let nullIdx: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		if !valid[i] {
+			nullIdx.Push(i)
+		} else if IsF64NaN(data[i]) {
+			nanIdx.Push(i)
+		} else {
+			validIdx.Push(i)
+		}
+		i += 1
+	}
+	let m = validIdx.Len()
+	var result = validIdx
+	if m > 1 {
+		let dataS = data.AsSlice()
+		let idxS = validIdx.AsSlice()
+		fixed (dataS, idxS) {
+			// SAFETY: `dataS` has length `n`, `idxS` has length `m <= n`, and every index in `idxS` is in `[0, n)`.
+			unsafe {
+				let dp = dataS.AsPtr()
+				let vp = idxS.AsPtr()
+				var start: I64 = 0
+				for start < m {
+					let end = if start + DF_SORT_RUN < m {
+						start + DF_SORT_RUN
+					} else {
+						m
+					}
+					var p = start + 1
+					if ascending {
+						for p < end {
+							let cur = *(vp + p)
+							let cv = *(dp + cur)
+							var j = p - 1
+							for j >= start && *(dp + *(vp + j)) > cv {
+								*(vp + j + 1) = *(vp + j)
+								j -= 1
+							}
+							*(vp + j + 1) = cur
+							p += 1
+						}
+					} else {
+						for p < end {
+							let cur = *(vp + p)
+							let cv = *(dp + cur)
+							var j = p - 1
+							for j >= start && *(dp + *(vp + j)) < cv {
+								*(vp + j + 1) = *(vp + j)
+								j -= 1
+							}
+							*(vp + j + 1) = cur
+							p += 1
+						}
+					}
+					start = end
+				}
+			}
+		}
+		if m > DF_SORT_RUN {
+			let aux = List[I64].WithCapacity(m)
+			// SAFETY: `aux` was allocated with capacity `m` and every slot `[0, m)` is written in the first merge pass below before being read.
+			unsafe {
+				aux.SetLen(m)
+			}
+			var src = validIdx
+			var dst = aux
+			var width = DF_SORT_RUN
+			for width < m {
+				let srcS = src.AsSlice()
+				let dstS = dst.AsSlice()
+				fixed (dataS, srcS, dstS) {
+					// SAFETY: `dataS` has length `n`; `srcS` and `dstS` are distinct pinned buffers of length `m` containing indices in `[0, n)`.
+					unsafe {
+						let dp = dataS.AsPtr()
+						let sp = srcS.AsPtr()
+						let dstp = dstS.AsPtr()
+						var left: I64 = 0
+						for left < m {
+							let mid = if left + width < m { left + width } else { m }
+							let right = if left + width * 2 < m {
+								left + width * 2
+							} else {
+								m
+							}
+							if mid >= right {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else if ascending && *(dp + *(sp + mid - 1)) <= *(dp + *(sp + mid)) {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else if !ascending && *(dp + *(sp + mid - 1)) >= *(dp + *(sp + mid)) {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else {
+								var lp = left
+								var rp = mid
+								var out = left
+								if ascending {
+									for lp < mid && rp < right {
+										let li = *(sp + lp)
+										let ri = *(sp + rp)
+										if *(dp + li) <= *(dp + ri) {
+											*(dstp + out) = li
+											lp += 1
+										} else {
+											*(dstp + out) = ri
+											rp += 1
+										}
+										out += 1
+									}
+								} else {
+									for lp < mid && rp < right {
+										let li = *(sp + lp)
+										let ri = *(sp + rp)
+										if *(dp + li) >= *(dp + ri) {
+											*(dstp + out) = li
+											lp += 1
+										} else {
+											*(dstp + out) = ri
+											rp += 1
+										}
+										out += 1
+									}
+								}
+								if lp < mid {
+									mem.Copy((dstp + out) as *U8, (sp + lp) as *U8, (mid - lp) * 8)
+								}
+								if rp < right {
+									mem.Copy((dstp + out) as *U8, (sp + rp) as *U8, (right - rp) * 8)
+								}
+							}
+							left += width * 2
+						}
+					}
+				}
+				let tmp = src
+				src = dst
+				dst = tmp
+				width = width * 2
+			}
+			result = src
+		}
+	}
+	if nanIdx.Len() == 0 && nullIdx.Len() == 0 {
+		return result
+	}
+	// CompareRows places NaN after finite values (before nulls), regardless of sort direction.
+	result.AppendSlice(nanIdx.AsSlice())
+	result.AppendSlice(nullIdx.AsSlice())
+	result
+}
+
+fun SortIndicesInt64Fast(valid: List[Bool], data: List[I64], ascending: Bool) -> List[I64] {
+	let n = valid.Len()
+	let validIdx = List[I64].WithCapacity(n)
+	let nullIdx: List[I64] = []
+	if IsAllValidDense(valid) {
+		if n > 0 {
+			// SAFETY: `validIdx` was allocated with capacity `n` and all `n` slots are initialized to `0..n` below.
+			unsafe {
+				validIdx.SetLen(n)
+			}
+			let vs = validIdx.AsSlice()
+			fixed (vs) {
+				// SAFETY: `vs` is pinned with length `n`; writes stay in `[0, n)`.
+				unsafe {
+					let vp = vs.AsPtr()
+					var i: I64 = 0
+					for i < n {
+						*(vp + i) = i
+						i += 1
+					}
+				}
+			}
+		}
+	} else {
+		var i: I64 = 0
+		for i < n {
+			if valid[i] {
+				validIdx.Push(i)
+			} else {
+				nullIdx.Push(i)
+			}
+			i += 1
+		}
+	}
+	let m = validIdx.Len()
+	var result = validIdx
+	if m > 1 {
+		let dataS = data.AsSlice()
+		let idxS = validIdx.AsSlice()
+		fixed (dataS, idxS) {
+			// SAFETY: `dataS` has length `n`, `idxS` has length `m <= n`, and every index in `idxS` is in `[0, n)`.
+			unsafe {
+				let dp = dataS.AsPtr()
+				let vp = idxS.AsPtr()
+				var start: I64 = 0
+				for start < m {
+					let end = if start + DF_SORT_RUN < m {
+						start + DF_SORT_RUN
+					} else {
+						m
+					}
+					var p = start + 1
+					if ascending {
+						for p < end {
+							let cur = *(vp + p)
+							let cv = *(dp + cur)
+							var j = p - 1
+							for j >= start && *(dp + *(vp + j)) > cv {
+								*(vp + j + 1) = *(vp + j)
+								j -= 1
+							}
+							*(vp + j + 1) = cur
+							p += 1
+						}
+					} else {
+						for p < end {
+							let cur = *(vp + p)
+							let cv = *(dp + cur)
+							var j = p - 1
+							for j >= start && *(dp + *(vp + j)) < cv {
+								*(vp + j + 1) = *(vp + j)
+								j -= 1
+							}
+							*(vp + j + 1) = cur
+							p += 1
+						}
+					}
+					start = end
+				}
+			}
+		}
+		if m > DF_SORT_RUN {
+			let aux = List[I64].WithCapacity(m)
+			// SAFETY: `aux` was allocated with capacity `m` and every slot `[0, m)` is written in the first merge pass below before being read.
+			unsafe {
+				aux.SetLen(m)
+			}
+			var src = validIdx
+			var dst = aux
+			var width = DF_SORT_RUN
+			for width < m {
+				let srcS = src.AsSlice()
+				let dstS = dst.AsSlice()
+				fixed (dataS, srcS, dstS) {
+					// SAFETY: `dataS` has length `n`; `srcS` and `dstS` are distinct pinned buffers of length `m` containing indices in `[0, n)`.
+					unsafe {
+						let dp = dataS.AsPtr()
+						let sp = srcS.AsPtr()
+						let dstp = dstS.AsPtr()
+						var left: I64 = 0
+						for left < m {
+							let mid = if left + width < m { left + width } else { m }
+							let right = if left + width * 2 < m {
+								left + width * 2
+							} else {
+								m
+							}
+							if mid >= right {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else if ascending && *(dp + *(sp + mid - 1)) <= *(dp + *(sp + mid)) {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else if !ascending && *(dp + *(sp + mid - 1)) >= *(dp + *(sp + mid)) {
+								mem.Copy((dstp + left) as *U8, (sp + left) as *U8, (right - left) * 8)
+							} else {
+								var lp = left
+								var rp = mid
+								var out = left
+								if ascending {
+									for lp < mid && rp < right {
+										let li = *(sp + lp)
+										let ri = *(sp + rp)
+										if *(dp + li) <= *(dp + ri) {
+											*(dstp + out) = li
+											lp += 1
+										} else {
+											*(dstp + out) = ri
+											rp += 1
+										}
+										out += 1
+									}
+								} else {
+									for lp < mid && rp < right {
+										let li = *(sp + lp)
+										let ri = *(sp + rp)
+										if *(dp + li) >= *(dp + ri) {
+											*(dstp + out) = li
+											lp += 1
+										} else {
+											*(dstp + out) = ri
+											rp += 1
+										}
+										out += 1
+									}
+								}
+								if lp < mid {
+									mem.Copy((dstp + out) as *U8, (sp + lp) as *U8, (mid - lp) * 8)
+								}
+								if rp < right {
+									mem.Copy((dstp + out) as *U8, (sp + rp) as *U8, (right - rp) * 8)
+								}
+							}
+							left += width * 2
+						}
+					}
+				}
+				let tmp = src
+				src = dst
+				dst = tmp
+				width = width * 2
+			}
+			result = src
+		}
+	}
+	if nullIdx.Len() == 0 {
+		return result
+	}
+	result.AppendSlice(nullIdx.AsSlice())
+	result
+}
+
+// ============================================================================
+// Single-Pass Columnar Type Inference & SIMD CSV Parsing
+// ============================================================================
+
+/// Single-pass type inference + column materialization (parses each numeric cell at most once,
+/// and short-circuits immediately on non-numeric strings).
+fun InferColumnSeriesFast(name: String, raw: List[String]) -> Series {
+	let n = raw.Len()
+	if n == 0 {
+		return SeriesFromUtf8Raw(name, [], [])
+	}
+	var allBool = true
+	var allInt = true
+	var allFloat = true
+	var nonNullCount: I64 = 0
+
+	let bData = List[Bool].WithCapacity(n)
+	let iData = List[I64].WithCapacity(n)
+	let fData = List[F64].WithCapacity(n)
+	let valid = List[Bool].WithCapacity(n)
+	var promotedToFloat = false
+
+	var i: I64 = 0
+	for i < n {
+		let s = raw[i]
+		if IsNullToken(s) {
+			valid.Push(false)
+			if allBool {
+				bData.Push(false)
+			}
+			if allInt {
+				iData.Push(0)
+			}
+			if promotedToFloat && allFloat {
+				fData.Push(0.0)
+			}
+			i += 1
+			continue
+		}
+		nonNullCount += 1
+		valid.Push(true)
+		if allBool {
+			match TryParseBool(s) {
+				.Some(v) => bData.Push(v)
+				.None => allBool = false
+			}
+		}
+		if allInt {
+			match TryParseI64(s) {
+				.Some(v) => iData.Push(v)
+				.None => {
+					allInt = false
+					if allFloat {
+						// Promote previously parsed ints to float once.
+						promotedToFloat = true
+						var k: I64 = 0
+						for k < i {
+							fData.Push(if valid[k] { iData[k] as F64 } else { 0.0 })
+							k += 1
+						}
+						match TryParseF64(s) {
+							.Some(fv) => fData.Push(fv)
+							.None => allFloat = false
+						}
+					}
+				}
+			}
+		} else if allFloat {
+			match TryParseF64(s) {
+				.Some(fv) => fData.Push(fv)
+				.None => allFloat = false
+			}
+		}
+		if !allBool && !allInt && !allFloat {
+			// Early exit: column is strictly Utf8!
+			return BuildUtf8ColumnFromCsv(name, raw)
+		}
+		i += 1
+	}
+
+	if nonNullCount == 0 {
+		return BuildUtf8ColumnFromCsv(name, raw)
+	}
+	if allBool {
+		return SeriesFromBoolRaw(name, bData, valid)
+	}
+	if allInt {
+		return SeriesFromInt64Raw(name, iData, valid)
+	}
+	if allFloat {
+		return SeriesFromFloat64Raw(name, fData, valid)
+	}
+	BuildUtf8ColumnFromCsv(name, raw)
+}

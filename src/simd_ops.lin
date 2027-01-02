@@ -233,7 +233,7 @@ fun FilterMaskInt64Fast(name: String, src: List[I64], srcValid: List[Bool], mask
 	let svS = srcValid.AsSlice()
 	let mS = mask.AsSlice()
 	fixed (srcS, svS, mS, d, valid) {
-		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, and `mS` has exactly `kept` true entries.
+		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, `mS` has exactly `kept` true entries, `SizeOf[Bool]() == 1`, and 8-byte mask loads use `mem.ReadUnaligned[U64]` guarded by `n - i >= 8`.
 		unsafe {
 			let ps = srcS.AsPtr()
 			let psv = svS.AsPtr() as *U8
@@ -243,8 +243,9 @@ fun FilterMaskInt64Fast(name: String, src: List[I64], srcValid: List[Bool], mask
 			var outPos: I64 = 0
 			var i: I64 = 0
 			if dense {
+				let isLE = BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64
 				for n - i >= 8 {
-					let w = *((pm + i) as *U64)
+					let w = mem.ReadUnaligned[U64]((pm + i) as *U64)
 					if w == 0u64 {
 						i += 8
 						continue
@@ -255,13 +256,23 @@ fun FilterMaskInt64Fast(name: String, src: List[I64], srcValid: List[Bool], mask
 						i += 8
 						continue
 					}
-					var k: I64 = 0
-					for k < 8 {
-						if *(pm + i + k) != 0u8 {
-							*(pd + outPos) = *(ps + i + k)
+					if isLE {
+						var mb = w & ALL_VALID_U64
+						for mb != 0u64 {
+							let lane = (bits.TrailingZeros64(mb) >> 3) as I64
+							*(pd + outPos) = *(ps + i + lane)
 							outPos += 1
+							mb = mb & mb - 1u64
 						}
-						k += 1
+					} else {
+						var k: I64 = 0
+						for k < 8 {
+							if *(pm + i + k) != 0u8 {
+								*(pd + outPos) = *(ps + i + k)
+								outPos += 1
+							}
+							k += 1
+						}
 					}
 					i += 8
 				}
@@ -326,7 +337,7 @@ fun FilterMaskFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], ma
 	let svS = srcValid.AsSlice()
 	let mS = mask.AsSlice()
 	fixed (srcS, svS, mS, d, valid) {
-		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, and `mS` has exactly `kept` true entries.
+		// SAFETY: all slices are pinned; `n == srcS.Len() == svS.Len() == mS.Len()`, `kept == d.Len() == valid.Len()`, `mS` has exactly `kept` true entries, `SizeOf[Bool]() == 1`, and 8-byte mask loads use `mem.ReadUnaligned[U64]` guarded by `n - i >= 8`.
 		unsafe {
 			let ps = srcS.AsPtr()
 			let psv = svS.AsPtr() as *U8
@@ -336,8 +347,9 @@ fun FilterMaskFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], ma
 			var outPos: I64 = 0
 			var i: I64 = 0
 			if dense {
+				let isLE = BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64
 				for n - i >= 8 {
-					let w = *((pm + i) as *U64)
+					let w = mem.ReadUnaligned[U64]((pm + i) as *U64)
 					if w == 0u64 {
 						i += 8
 						continue
@@ -348,13 +360,23 @@ fun FilterMaskFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], ma
 						i += 8
 						continue
 					}
-					var k: I64 = 0
-					for k < 8 {
-						if *(pm + i + k) != 0u8 {
-							*(pd + outPos) = *(ps + i + k)
+					if isLE {
+						var mb = w & ALL_VALID_U64
+						for mb != 0u64 {
+							let lane = (bits.TrailingZeros64(mb) >> 3) as I64
+							*(pd + outPos) = *(ps + i + lane)
 							outPos += 1
+							mb = mb & mb - 1u64
 						}
-						k += 1
+					} else {
+						var k: I64 = 0
+						for k < 8 {
+							if *(pm + i + k) != 0u8 {
+								*(pd + outPos) = *(ps + i + k)
+								outPos += 1
+							}
+							k += 1
+						}
 					}
 					i += 8
 				}
@@ -424,9 +446,10 @@ fun TakeInt64Fast(name: String, src: List[I64], srcValid: List[Bool], indices: L
 			let pv = valid.AsPtr() as *U8
 			var i: I64 = 0
 			if dense {
+				let nU = n as U64
 				for i < m {
 					let idx = *(pi + i)
-					if idx < 0 || idx >= n {
+					if idx as U64 >= nU {
 						*(pd + i) = 0
 						*(pv + i) = 0u8
 					} else {
@@ -496,9 +519,10 @@ fun TakeFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], indices:
 			let pv = valid.AsPtr() as *U8
 			var i: I64 = 0
 			if dense {
+				let nU = n as U64
 				for i < m {
 					let idx = *(pi + i)
-					if idx < 0 || idx >= n {
+					if idx as U64 >= nU {
 						*(pd + i) = 0.0
 						*(pv + i) = 0u8
 					} else {
@@ -523,59 +547,4 @@ fun TakeFloat64Fast(name: String, src: List[F64], srcValid: List[Bool], indices:
 		}
 	}
 	SeriesFromFloat64Raw(name, d, valid)
-}
-
-/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'"'`, `'\n'`, or `'\r'`, or `bs.Len()`.
-fun FindCsvSpecialSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
-	let n = bs.Len()
-	var i = start
-	if n - i >= 16 {
-		let vDelim = simd.U8x16.Splat(delim)
-		let vQuote = simd.U8x16.Splat(b'"')
-		let vLf = simd.U8x16.Splat(b'\n')
-		let vCr = simd.U8x16.Splat(b'\r')
-		for n - i >= 16 {
-			let v = simd.U8x16.LoadSlice(bs, i)
-			let m = v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vLf) | v.EqMask(vCr)
-			if m != 0u32 {
-				return i + bits.TrailingZeros32(m)
-			}
-			i += 16
-		}
-	}
-	for i < n {
-		let b = bs[i]
-		if b == delim || b == b'"' || b == b'\n' || b == b'\r' {
-			return i
-		}
-		i += 1
-	}
-	n
-}
-
-/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'\n'`, or `'\r'`, or `bs.Len()`.
-fun FindCsvFieldEndSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
-	let n = bs.Len()
-	var i = start
-	if n - i >= 16 {
-		let vDelim = simd.U8x16.Splat(delim)
-		let vLf = simd.U8x16.Splat(b'\n')
-		let vCr = simd.U8x16.Splat(b'\r')
-		for n - i >= 16 {
-			let v = simd.U8x16.LoadSlice(bs, i)
-			let m = v.EqMask(vDelim) | v.EqMask(vLf) | v.EqMask(vCr)
-			if m != 0u32 {
-				return i + bits.TrailingZeros32(m)
-			}
-			i += 16
-		}
-	}
-	for i < n {
-		let b = bs[i]
-		if b == delim || b == b'\n' || b == b'\r' {
-			return i
-		}
-		i += 1
-	}
-	n
 }

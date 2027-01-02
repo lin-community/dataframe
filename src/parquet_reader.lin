@@ -181,20 +181,52 @@ pub fun ReadParquetWithStats(data: List[U8], opts: ParquetReadOptions) -> Parque
 		return .Err(DataFrameError.ParquetError("Parquet row group row counts do not match file num_rows"))
 	}
 
+	// Evaluate RowGroup pushdown predicates up front to pre-size column builders once.
+	let activeRowGroups: List[I64] = []
 	var readRowGroups: I64 = 0
 	var skippedRowGroups: I64 = 0
 	var rowsRead: I64 = 0
-
-	for rg in meta.rowGroups {
+	var rgIdx: I64 = 0
+	for rgIdx < meta.rowGroups.Len() {
+		let rg = meta.rowGroups[rgIdx]
 		if rg.columns.Len() != ncols {
 			return .Err(DataFrameError.ParquetError("row group column count does not match schema"))
 		}
 		if ShouldSkipRowGroup(rg, leafSchemas, leafIndexByName, opts.predicates) {
 			skippedRowGroups += 1
-			continue
+		} else {
+			activeRowGroups.Push(rgIdx)
+			readRowGroups += 1
+			rowsRead += rg.numRows
 		}
-		readRowGroups += 1
-		rowsRead += rg.numRows
+		rgIdx += 1
+	}
+
+	// Bounded pre-reservation avoids multi-row-group reallocations while staying OOM-safe on forged headers.
+	let maxSafeReserve = data.Len() * 8 + 64
+	let reserveRows = if rowsRead < maxSafeReserve {
+		rowsRead
+	} else {
+		maxSafeReserve
+	}
+	if reserveRows > 0 {
+		bi = 0
+		for bi < numSelected {
+			let b = builders[bi]
+			b.validity.Reserve(reserveRows)
+			match b.dtype {
+				.Int64 => b.int64Data.Reserve(reserveRows)
+				.Float64 => b.float64Data.Reserve(reserveRows)
+				.Bool => b.boolData.Reserve(reserveRows)
+				.Utf8 => b.utf8Data.Reserve(reserveRows)
+				.Binary => b.binaryData.Reserve(reserveRows)
+			}
+			bi += 1
+		}
+	}
+
+	for activeIdx in activeRowGroups {
+		let rg = meta.rowGroups[activeIdx]
 		if opts.maxRowGroupBytes > 0 && rg.totalByteSize > opts.maxRowGroupBytes {
 			return .Err(DataFrameError.ParquetError("Parquet row group exceeds maxRowGroupBytes limit"))
 		}

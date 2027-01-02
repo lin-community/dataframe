@@ -1,3 +1,6 @@
+import core.bits
+import core.simd
+
 fun BuildJoinedFrame(
 	left: DataFrame,
 	right: DataFrame,
@@ -73,6 +76,61 @@ fun FloatDelimConflict(delim: U8) -> Bool {
 	delim == b'-' || delim == b'+' || delim == b'.' || delim == b'e' || delim == b'E' ||
 		delim == b'N' || delim == b'a' || delim == b'I' || delim == b'n' || delim == b'f' ||
 		(delim >= b'0' && delim <= b'9')
+}
+
+/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'"'`, `'\n'`, or `'\r'`, or `bs.Len()`.
+fun FindCsvSpecialSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
+	let n = bs.Len()
+	var i = start
+	if n - i >= 16 {
+		let vDelim = simd.U8x16.Splat(delim)
+		let vQuote = simd.U8x16.Splat(b'"')
+		let vLf = simd.U8x16.Splat(b'\n')
+		let vCr = simd.U8x16.Splat(b'\r')
+		for n - i >= 16 {
+			let v = simd.U8x16.LoadSlice(bs, i)
+			let m = v.EqMask(vDelim) | v.EqMask(vQuote) | v.EqMask(vLf) | v.EqMask(vCr)
+			if m != 0u32 {
+				return i + bits.TrailingZeros32(m)
+			}
+			i += 16
+		}
+	}
+	for i < n {
+		let b = bs[i]
+		if b == delim || b == b'"' || b == b'\n' || b == b'\r' {
+			return i
+		}
+		i += 1
+	}
+	n
+}
+
+/// SIMD `U8x16` scan returning the first index `>= start` where `bs[i]` is `delim`, `'\n'`, or `'\r'`, or `bs.Len()`.
+fun FindCsvFieldEndSimd(bs: Slice[U8], start: I64, delim: U8) -> I64 {
+	let n = bs.Len()
+	var i = start
+	if n - i >= 16 {
+		let vDelim = simd.U8x16.Splat(delim)
+		let vLf = simd.U8x16.Splat(b'\n')
+		let vCr = simd.U8x16.Splat(b'\r')
+		for n - i >= 16 {
+			let v = simd.U8x16.LoadSlice(bs, i)
+			let m = v.EqMask(vDelim) | v.EqMask(vLf) | v.EqMask(vCr)
+			if m != 0u32 {
+				return i + bits.TrailingZeros32(m)
+			}
+			i += 16
+		}
+	}
+	for i < n {
+		let b = bs[i]
+		if b == delim || b == b'\n' || b == b'\r' {
+			return i
+		}
+		i += 1
+	}
+	n
 }
 
 fun AppendCsvField(sb: StringBuilder, val: String, delim: U8) {

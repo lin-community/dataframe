@@ -278,6 +278,32 @@ pub struct Series {
 
 fun MakeAllValid(n: I64) -> List[Bool] {
 	let out = List[Bool].WithCapacity(n)
+	if n <= 0 {
+		return out
+	}
+	if SizeOf[Bool]() == 1 {
+		// SAFETY: `out` was allocated with capacity `n` and every byte in `[0, n)` is initialized to `1u8` (`true`) below.
+		unsafe {
+			out.SetLen(n)
+		}
+		let s = out.AsSlice()
+		fixed (s) {
+			// SAFETY: `s` is pinned with length `n` and `SizeOf[Bool]() == 1`; all 8-byte unaligned writes verify `n - i >= 8` and byte tail stays in `[0, n)`.
+			unsafe {
+				let p = s.AsPtr() as *U8
+				var i: I64 = 0
+				for n - i >= 8 {
+					mem.WriteUnaligned[U64]((p + i) as *U64, ALL_VALID_U64)
+					i += 8
+				}
+				for i < n {
+					*(p + i) = 1u8
+					i += 1
+				}
+			}
+		}
+		return out
+	}
 	var i: I64 = 0
 	for i < n {
 		out.Push(true)

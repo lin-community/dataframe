@@ -68,6 +68,9 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed .
+
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
@@ -80,6 +83,23 @@ jobs:
             echo "Pure-Lin boundary violation detected"
             exit 1
           fi
+
+      - name: Non-test file line count gate (<= 600L)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          fail=0
+          for f in src/*.lin; do
+            case "$f" in
+              *_test.lin) continue ;;
+            esac
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "ERROR: $f has $lines lines (limit: 600)"
+              fail=1
+            fi
+          done
+          exit "$fail"
 
   benchmark:
     name: Benchmark (ubuntu-latest)

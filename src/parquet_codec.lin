@@ -87,8 +87,7 @@ pub fun ParquetDecompressPageRange(
 				let empty: List[U8] = []
 				return .Ok(empty)
 			}
-			let comp = CopySliceToList(data, start, compSize)
-			let decomp = match lz4.DecompressBlock(comp, limit) {
+			let decomp = match lz4.DecompressBlockSlice(data.AsSlice()[start..start + compSize], limit) {
 				.Ok(b) => b
 				.Err(e) => return .Err(DataFrameError.ParquetError("LZ4_RAW page decompression failed: " + e.ToString()))
 			}
@@ -141,12 +140,11 @@ fun DecompressHadoopLz4Range(data: List[U8], start: I64, end: I64, maxBytes: I64
 				return .Err(DataFrameError.ParquetError("truncated legacy Hadoop LZ4 sub-block payload"))
 			}
 			let remInBlock = blockUncompLen - producedInBlock
-			let comp = CopySliceToList(data, pos, subCompLen)
-			pos += subCompLen
-			let chunk = match lz4.DecompressBlock(comp, remInBlock) {
+			let chunk = match lz4.DecompressBlockSlice(data.AsSlice()[pos..pos + subCompLen], remInBlock) {
 				.Ok(b) => b
 				.Err(e) => return .Err(DataFrameError.ParquetError("legacy Hadoop LZ4 decompression failed: " + e.ToString()))
 			}
+			pos += subCompLen
 			if chunk.Len() == 0 && remInBlock > 0 {
 				return .Err(DataFrameError.ParquetError("non-progressing legacy Hadoop LZ4 sub-block"))
 			}
